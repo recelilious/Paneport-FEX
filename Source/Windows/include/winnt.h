@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: Copyright (C) the Wine project
+//
+// Changed for Paneport on 2026-11-27: takes the TEB from the thread's TSD instead of x18.
 
 #pragma once
 
