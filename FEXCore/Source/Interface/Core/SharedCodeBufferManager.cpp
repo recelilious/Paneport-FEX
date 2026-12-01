@@ -33,7 +33,7 @@ static std::atomic<size_t> LiveCodeBufferBytes {};
 // buffers leave free.
 static constexpr size_t POOL_CODE_RESERVE = 1024 * 1024 * 4;
 // A buffer of a pool must lie in one region of it, and Paneport's regions are 128MiB, less up to
-// 64KiB that the alignment of a region's granules costs. Three buffers of this size and the
+// 128KiB that the alignment of a region's granules costs. Three buffers of this size and the
 // dispatcher fit in any one region, however the pool is cut into regions, so that the buffer that
 // is full, its successor and one that another thread still holds can be alive together.
 static constexpr size_t POOL_MAX_CODE_SIZE = 1024 * 1024 * 32;
