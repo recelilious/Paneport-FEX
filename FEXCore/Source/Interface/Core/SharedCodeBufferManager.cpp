@@ -27,14 +27,27 @@ static constexpr size_t MIN_CODE_SIZE = 1024 * 1024;
 static std::atomic<size_t> LiveCodeBuffers {};
 static std::atomic<size_t> LiveCodeBufferBytes {};
 
-// The largest code buffer. A host that holds generated code in a pool of a fixed size, see
-// FEXCore::Allocator::JITCodeLimit, caps it at the largest power of two that is at most half the
-// limit, because a full buffer and its successor are alive together until every thread has let
-// go of the old one. The MaxCodeBufferSize option caps it further.
+// A host that holds generated code in a pool of a fixed size, see FEXCore::Allocator::JITCodeLimit,
+// has room for the buffers and for what else lives in the same memory: the dispatcher, which takes
+// one granule of 64KiB, and the executable allocations of other users. The reserve is what the
+// buffers leave free.
+static constexpr size_t POOL_CODE_RESERVE = 1024 * 1024 * 4;
+// A buffer of a pool must lie in one region of it, and Paneport's regions are 128MiB, less up to
+// 64KiB that the alignment of a region's granules costs. Three buffers of this size and the
+// dispatcher fit in any one region, however the pool is cut into regions, so that the buffer that
+// is full, its successor and one that another thread still holds can be alive together.
+static constexpr size_t POOL_MAX_CODE_SIZE = 1024 * 1024 * 32;
+
+// The largest code buffer. A host with a pool caps it at POOL_MAX_CODE_SIZE, and at the largest
+// power of two for which three buffers and the reserve fit in the pool's code limit: a full
+// buffer and its successor are alive together until every thread has let go of the old one, and
+// a thread that has compiled nothing since can keep one more alive. The MaxCodeBufferSize option
+// caps it further.
 static size_t MaxCodeSize() {
   size_t Max = MAX_CODE_SIZE;
   if (const size_t Limit = FEXCore::Allocator::JITCodeLimit) {
-    while (Max > Limit / 2 && Max > MIN_CODE_SIZE) {
+    Max = std::min<size_t>(Max, POOL_MAX_CODE_SIZE);
+    while (3 * Max + POOL_CODE_RESERVE > Limit && Max > MIN_CODE_SIZE) {
       Max /= 2;
     }
   }
