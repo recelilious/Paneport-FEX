@@ -680,6 +680,9 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
     // Taking branch block
     if (TrueBlock != JumpTargets.end()) {
       SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
+      if (Target <= Op->PC) {
+        SetLoopHeader(TrueBlock->second.BlockEntry);
+      }
     } else {
       // Make sure to start a new block after ending this one
       auto JumpTarget = CreateNewCodeBlockAtEnd();
@@ -731,6 +734,9 @@ void OpDispatchBuilder::CondJUMPRCXOp(OpcodeArgs) {
     // Taking branch block
     if (TrueBlock != JumpTargets.end()) {
       SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
+      if (Target <= Op->PC) {
+        SetLoopHeader(TrueBlock->second.BlockEntry);
+      }
     } else {
       // Make sure to start a new block after ending this one
       auto JumpTarget = CreateNewCodeBlockAtEnd();
@@ -801,6 +807,9 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
     // Taking branch block
     if (TrueBlock != JumpTargets.end()) {
       SetTrueJumpTarget(CondJump_, TrueBlock->second.BlockEntry);
+      if (Target <= Op->PC) {
+        SetLoopHeader(TrueBlock->second.BlockEntry);
+      }
     } else {
       // Make sure to start a new block after ending this one
       auto JumpTarget = CreateNewCodeBlockAtEnd();

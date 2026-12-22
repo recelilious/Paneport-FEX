@@ -383,6 +383,9 @@ DEF_OP(ThreadRemoveCodeEntry) {
 
   SpillStaticRegs(TMP1);
 
+  // This leaves the block for good, so free the stack of its spill slots.
+  ResetStack();
+
   // Store the new RIP to go to.
   str(GetReg(Op->NewRIP).X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
 

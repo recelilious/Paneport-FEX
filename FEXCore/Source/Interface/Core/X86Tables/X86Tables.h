@@ -234,6 +234,7 @@ struct DecodedInst {
   const X86InstInfo* TableInfo;
 
   uint32_t Flags;
+  uint32_t GuestCRC; // Of the bytes that were decoded, 0 for an instruction that is invalid or longer than any of x86
   uint16_t OP;
   uint8_t OPRaw;
 

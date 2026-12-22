@@ -296,6 +296,14 @@ public:
     Op->FalseBlock.NodeOffset = Target->Wrapped(DualListData.ListBegin()).NodeOffset;
   }
 
+  // Marks a block that a conditional jump of the guest goes back to, so that the loop checks for a pending suspension.
+  void SetLoopHeader(Ref Target) {
+    LOGMAN_THROW_A_FMT(Target->Op(DualListData.DataBegin())->Op == OP_CODEBLOCK, "Tried marking %{} {} as a loop header",
+                       Target->Wrapped(DualListData.ListBegin()).ID(), IR::GetName(Target->Op(DualListData.DataBegin())->Op));
+
+    Target->Op(DualListData.DataBegin())->CW<IROp_CodeBlock>()->LoopHeader = true;
+  }
+
   void SetJumpTarget(IRPair<IROp_Jump> Op, Ref Target) {
     LOGMAN_THROW_A_FMT(Target->Op(DualListData.DataBegin())->Op == OP_CODEBLOCK, "Tried setting Jump target to %{} {}",
                        Target->Wrapped(DualListData.ListBegin()).ID(), IR::GetName(Target->Op(DualListData.DataBegin())->Op));
@@ -434,7 +442,7 @@ public:
     SetWriteCursor(nullptr); // Orphan from any previous nodes
 
     auto ID = ViewIR().GetHeader()->BlockCount++;
-    auto CodeNode = _CodeBlock(InvalidNode, InvalidNode, ID, EntryPoint, GuestEntryOffset);
+    auto CodeNode = _CodeBlock(InvalidNode, InvalidNode, ID, EntryPoint, false, GuestEntryOffset);
 
     CodeBlocks.emplace_back(CodeNode);
 

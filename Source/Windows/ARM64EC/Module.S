@@ -43,12 +43,68 @@ ExitToX64:
   str lr, [sp, #-8]! // Push return address to stack, this will be popped by the x86 RET instr.
 
 enter_jit:
+  // Paneport: native code may have made a system call that wrote to a page with translated code, which ends Wine's watch of
+  // the page. FEX has to hear of it before this thread runs translated code again.
+  adrp x16, LostCodeWatchCount
+  ldr x16, [x16, #:lo12:LostCodeWatchCount]
+  ldar w16, [x16]
+  adrp x17, HandlingLostCodeWatches
+  add x17, x17, #:lo12:HandlingLostCodeWatches
+  ldar w17, [x17]
+  orr w16, w16, w17
+  cbnz w16, handle_lost_code_watches
+
+enter_jit_no_lost_watches:
   LOAD_TEB x17
   ldr x17, [x17, #0x1788] // TEB->ChpeV2CpuAreaInfo
   mov w16, #1
   strb w16, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
   ldr x16, [x17, #0x40] // ChpeV2CpuAreaInfo->EmulatorData[2] - DispatcherLoopTopEnterEC
   br x16 // DispatcherLoopTopEnterEC(RIP:x9, CPUArea:x17)
+
+handle_lost_code_watches:
+  // The registers of the call or the return are live here: x9 holds the target, and the rest the guest's volatile registers.
+  // SP may be only 8-byte aligned.
+  mov x16, sp
+  sub x17, x16, #0x190
+  and sp, x17, #0xfffffffffffffff0
+  stp x16, lr, [sp, #0x0]
+  stp x0, x1, [sp, #0x10]
+  stp x2, x3, [sp, #0x20]
+  stp x4, x5, [sp, #0x30]
+  stp x6, x7, [sp, #0x40]
+  stp x8, x9, [sp, #0x50]
+  stp x10, x11, [sp, #0x60]
+  stp x12, x13, [sp, #0x70]
+  stp x14, x15, [sp, #0x80]
+  stp q0, q1, [sp, #0x90]
+  stp q2, q3, [sp, #0xb0]
+  stp q4, q5, [sp, #0xd0]
+  stp q6, q7, [sp, #0xf0]
+  stp q8, q9, [sp, #0x110]
+  stp q10, q11, [sp, #0x130]
+  stp q12, q13, [sp, #0x150]
+  stp q14, q15, [sp, #0x170]
+  bl "#HandleLostCodeWatches"
+  ldp q14, q15, [sp, #0x170]
+  ldp q12, q13, [sp, #0x150]
+  ldp q10, q11, [sp, #0x130]
+  ldp q8, q9, [sp, #0x110]
+  ldp q6, q7, [sp, #0xf0]
+  ldp q4, q5, [sp, #0xd0]
+  ldp q2, q3, [sp, #0xb0]
+  ldp q0, q1, [sp, #0x90]
+  ldp x14, x15, [sp, #0x80]
+  ldp x12, x13, [sp, #0x70]
+  ldp x10, x11, [sp, #0x60]
+  ldp x8, x9, [sp, #0x50]
+  ldp x6, x7, [sp, #0x40]
+  ldp x4, x5, [sp, #0x30]
+  ldp x2, x3, [sp, #0x20]
+  ldp x0, x1, [sp, #0x10]
+  ldp x16, lr, [sp, #0x0]
+  mov sp, x16
+  b enter_jit_no_lost_watches
 
   // Invoked by KiUserEmulationDispatcher after e.g. an NtContinue to x86 code
 .global BeginSimulation

@@ -158,7 +158,8 @@ std::optional<FEX::Windows::CPUFeatures> CPUFeatures;
 std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
 std::optional<FEX::Windows::ImageTracker> ImageTracker;
 
-std::mutex ThreadCreationMutex;
+// Recursive, as an invalidation can come while a notification of the memory that it frees or changes still holds it.
+std::recursive_mutex ThreadCreationMutex;
 // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
 std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
 
@@ -478,6 +479,7 @@ public:
       // The callee gets a host pointer, but pointers in the structure are guest addresses. NULL stays NULL.
       void* Args = StackArgs->Args ? reinterpret_cast<void*>(GuestToHost(StackArgs->Args)) : nullptr;
       ReturnRAX = static_cast<uint64_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, Args));
+      InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
       Context::LockJITContext();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
     } else if (Frame->State.rip == HostToGuest(reinterpret_cast<uint64_t>(BridgeInstrs::Syscall))) {
@@ -490,6 +492,7 @@ public:
       Context::UnlockJITContext();
       Wow64ProcessPendingCrossProcessItems();
       ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(GuestToHost(ReturnRSP + 4))));
+      InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
       Context::LockJITContext();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
     }
@@ -513,6 +516,7 @@ public:
   }
 
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+    std::scoped_lock Lock(ThreadCreationMutex);
     InvalidationTracker->InvalidateAlignedInterval(GuestToHost(Start), Length, false);
   }
 
@@ -534,8 +538,13 @@ public:
     return Range;
   }
 
+  bool NeedsCodeValidation(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+    return InvalidationTracker->NeedsCodeValidation(GuestToHost(Start), Length);
+  }
+
   void PreCompile() override {
     Wow64ProcessPendingCrossProcessItems();
+    InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
   }
 };
 
@@ -799,9 +808,10 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
     if (Thread) {
       std::scoped_lock Lock(ThreadCreationMutex);
       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
-      if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress)) {
+      if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, *Exception)) {
+        const auto [TrapBase, TrapSize] = InvalidationTracker->GetTrapInterval(FaultAddress);
         if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
-            CTX->IsAddressInCurrentBlock(Thread, HostToGuest(FaultAddress) & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+            CTX->IsAddressInCurrentBlock(Thread, HostToGuest(TrapBase), TrapSize)) {
           Context::ReconstructThreadState(Context);
           LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
                             Thread->CurrentFrame->State.rip, FaultAddress);
@@ -841,7 +851,8 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   auto& Fault = Thread->CurrentFrame->SynchronousFaultData;
   BOOL FirstChance = TRUE;
   EXCEPTION_RECORD GuestException =
-    FEX::Windows::HandleGuestException(Fault, *Exception, WowContext->Eip, WowContext->Eax, WowContext->Ecx, FirstChance);
+    FEX::Windows::HandleGuestException(Fault, *Exception, WowContext->Eip, WowContext->Eax, WowContext->Ecx,
+                                       InvalidationTracker->GetExecuteFaultAddress(GuestToHost(WowContext->Eip)), FirstChance);
   if (GuestException.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && GuestException.NumberParameters >= 2) {
     // The guest expects its own address, as in the context.
     GuestException.ExceptionInformation[1] = HostToGuest(GuestException.ExceptionInformation[1]);

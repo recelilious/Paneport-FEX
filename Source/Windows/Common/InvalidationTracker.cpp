@@ -7,15 +7,40 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include "InvalidationTracker.h"
+#include <libloaderapi.h>
+#include <ntstatus.h>
 #include <windef.h>
 #include <winternl.h>
+
+#ifndef STATUS_EXECUTABLE_MEMORY_WRITE
+#define STATUS_EXECUTABLE_MEMORY_WRITE ((NTSTATUS)0xC0000723L)
+#endif
+
+LONG HandlingLostCodeWatches {};
 
 namespace FEX::Windows {
 InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX, const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads)
   : CTX {CTX}
-  , Threads {Threads} {
+  , Threads {Threads}
+  , TrapSize {FEXCore::Utils::FEX_PAGE_SIZE} {
   FEX_CONFIG_OPT(SMCChecks, SMCCHECKS);
   SMCDetectionDisabled = (SMCChecks == FEXCore::Config::CONFIG_SMC_NONE);
+
+  const auto NtDll = GetModuleHandleW(L"ntdll.dll");
+  WineWatchCode = reinterpret_cast<decltype(WineWatchCode)>(GetProcAddress(NtDll, "__wine_watch_code"));
+  WineUnwatchCode = reinterpret_cast<decltype(WineUnwatchCode)>(GetProcAddress(NtDll, "__wine_unwatch_code"));
+  WineGetLostCodeWatch = reinterpret_cast<decltype(WineGetLostCodeWatch)>(GetProcAddress(NtDll, "__wine_get_lost_code_watch"));
+  if (WineWatchCode && WineUnwatchCode && WineGetLostCodeWatch) {
+    // Nothing to watch, only asks for these two.
+    void* Count {};
+    SIZE_T HostPageSize {};
+    WineWatchCode(&Count, &HostPageSize);
+    TrapSize = HostPageSize;
+    LostCodeWatchCount = static_cast<const LONG*>(Count);
+  } else {
+    WineWatchCode = nullptr;
+    WineGetLostCodeWatch = nullptr;
+  }
 
   MEMORY_BASIC_INFORMATION Info;
   uint64_t Address = 0;
@@ -189,6 +214,7 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
     std::unique_lock Lock(IntervalsLock);
     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+    std::erase_if(TrappedWrites, [&](const auto& Page) { return Page.first - SectionBase < SectionSize; });
   }
 
   return {SectionBase, SectionSize};
@@ -209,6 +235,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
     std::unique_lock Lock(IntervalsLock);
     XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+    std::erase_if(TrappedWrites, [&](const auto& Page) { return Page.first - AlignedBase < AlignedSize; });
   }
 }
 
@@ -216,7 +243,36 @@ void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size)
   ProtectRWXIntervalsInternal(Address, Size, false);
 }
 
-bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc, uint64_t FaultAddress) {
+bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc, const EXCEPTION_RECORD& Exception) {
+  // Only writes are trapped. The execute fault that FEX raises itself for code that it can't fetch has an address in an RWX
+  // interval as well, and to drop its translation and run it again would raise it again without end.
+  if (Exception.ExceptionInformation[0] != EXCEPTION_WRITE_FAULT) {
+    return false;
+  }
+  const auto FaultAddress = static_cast<uint64_t>(Exception.ExceptionInformation[1]);
+
+  if (WineWatchCode) {
+    // Wine marks the faults of its watch, every other one is the guest's.
+    if (Exception.NumberParameters < 3 || static_cast<NTSTATUS>(Exception.ExceptionInformation[2]) != STATUS_EXECUTABLE_MEMORY_WRITE) {
+      return false;
+    }
+
+    const auto [Base, Size] = GetTrapInterval(FaultAddress);
+    {
+      std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
+
+      // As below. The end of the watch lets the guest write to the whole host page, so all of its code has to go.
+      InvalidateIntervalInternalLocked(Base, Size);
+      if (WineUnwatchCode(reinterpret_cast<void*>(Base), static_cast<SIZE_T>(Size))) {
+        LogMan::Msg::EFmt("Couldn't end the watch of the code at {:X}", Base);
+        return false;
+      }
+      CountTrappedWrite(Base);
+    }
+    DetectMonoBackpatcherBlock(Thread, HostPc);
+    return true;
+  }
+
   const auto [NeedsInvalidate, UntrapProt] = [&](uint64_t Address) -> std::pair<bool, ULONG> {
     std::shared_lock Lock(IntervalsLock);
     if (!RWXIntervals.Query(Address).Enclosed) {
@@ -246,6 +302,50 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
 
 bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size) {
   return ProtectRWXIntervalsInternal(Address, Size, true);
+}
+
+void InvalidationTracker::HandleLostCodeWatch(uint64_t Address, uint64_t Size) {
+  std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
+  InvalidateIntervalInternalLocked(Address, Size);
+  if (Address) {
+    // Not the whole address space, which Wine returns when it lost more pages than it remembers.
+    CountTrappedWrite(Address);
+  }
+}
+
+bool InvalidationTracker::NeedsCodeValidation(uint64_t Address, uint64_t Size) {
+  if (!WineWatchCode) {
+    return false;
+  }
+
+  std::shared_lock Lock(IntervalsLock);
+  if (SMCDetectionDisabled || TrappedWrites.empty()) {
+    return false;
+  }
+
+  for (auto Base = GetTrapInterval(Address).first; Base < Address + Size; Base += TrapSize) {
+    const auto It = TrappedWrites.find(Base);
+    if (It != TrappedWrites.end() && It->second >= MaxTrappedWrites) {
+      return true;
+    }
+  }
+  return false;
+}
+
+uint64_t InvalidationTracker::GetExecuteFaultAddress(uint64_t RIP) {
+  static constexpr uint64_t MaxInstSize = 15;
+
+  std::shared_lock Lock(IntervalsLock);
+  for (uint64_t Address = RIP; Address - RIP < MaxInstSize;) {
+    const auto Query = XIntervals.Query(Address);
+    if (!Query.Enclosed) {
+      return Address;
+    }
+    Address = Query.Interval.End;
+  }
+
+  // Another thread made the code executable in the meantime.
+  return RIP;
 }
 
 FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
@@ -310,10 +410,38 @@ void InvalidationTracker::DisableSMCDetection() {
       void* TmpAddress = reinterpret_cast<void*>(Address);
       SIZE_T TmpSize = static_cast<SIZE_T>(Query.Size);
       ULONG TmpProt;
-      NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, GetUntrapProt(Address), &TmpProt);
+      if (WineWatchCode) {
+        WineUnwatchCode(TmpAddress, TmpSize);
+      } else {
+        NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, GetUntrapProt(Address), &TmpProt);
+      }
     }
     Address += Query.Size;
   } while (Query.Size);
+}
+
+void InvalidationTracker::WatchInterval(uint64_t Address, uint64_t Size) {
+  const auto End = Address + Size;
+  while (Address < End) {
+    const auto [Base, BaseSize] = GetTrapInterval(Address);
+    const auto Next = std::min(End, Base + BaseSize);
+    const auto It = TrappedWrites.find(Base);
+    if (It == TrappedWrites.end() || It->second < MaxTrappedWrites) {
+      void* TmpAddress = reinterpret_cast<void*>(Address);
+      SIZE_T TmpSize = static_cast<SIZE_T>(Next - Address);
+      if (WineWatchCode(&TmpAddress, &TmpSize)) {
+        LogMan::Msg::EFmt("Couldn't watch the code at {:X}", Address);
+      }
+    }
+    Address = Next;
+  }
+}
+
+void InvalidationTracker::CountTrappedWrite(uint64_t Address) {
+  std::unique_lock Lock(IntervalsLock);
+  if (++TrappedWrites[Address] == MaxTrappedWrites) {
+    LogMan::Msg::DFmt("Validating the code at {:X} instead of trapping its writes", Address);
+  }
 }
 
 ULONG InvalidationTracker::GetTrapProt(uint64_t Address) const {
@@ -372,14 +500,22 @@ bool InvalidationTracker::ProtectRWXIntervalsInternal(uint64_t Address, uint64_t
           // applied and the invalidation mutex must be locked throughout.
           // Do this lazily only when an RWX region is actually hit.
           // NOTE: This assumes CodeInvalidationMutex is locked by the caller
-          InvalidateIntervalInternalLocked(Address, Size);
+          const auto Base = GetTrapInterval(Address).first;
+          const auto [LastBase, LastSize] = GetTrapInterval(End - 1);
+          InvalidateIntervalInternalLocked(Base, LastBase + LastSize - Base);
         }
         HitRWXInterval = true;
       }
       void* TmpAddress = reinterpret_cast<void*>(Address);
       SIZE_T TmpSize = static_cast<SIZE_T>(std::min(End, Address + Query.Size) - Address);
       ULONG TmpProt;
-      NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, ForWriteLocked ? GetUntrapProt(Address) : GetTrapProt(Address), &TmpProt);
+      if (!WineWatchCode) {
+        NtProtectVirtualMemory(NtCurrentProcess(), &TmpAddress, &TmpSize, ForWriteLocked ? GetUntrapProt(Address) : GetTrapProt(Address), &TmpProt);
+      } else if (ForWriteLocked) {
+        WineUnwatchCode(TmpAddress, TmpSize);
+      } else {
+        WatchInterval(Address, TmpSize);
+      }
     } else if (!Query.Size) {
       // No more regions past `Address` in the interval list
       break;
