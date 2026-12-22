@@ -75,7 +75,15 @@ DLLEXPORT_FUNC(void*, VirtualAlloc2,
                 MEM_EXTENDED_PARAMETER* ExtendedParameters, ULONG ParameterCount)) {
   NTSTATUS Status;
 #ifndef _M_ARM64EC
-  if (!BaseAddress) {
+  // Paneport: memory for generated code comes from memory that Wine keeps for it, outside the guest's address space, and
+  // Wine can't meet address requirements there.
+  bool IsGeneratedCode = false;
+  for (ULONG i = 0; ExtendedParameters && i < ParameterCount; ++i) {
+    IsGeneratedCode |= ExtendedParameters[i].Type == MemExtendedParameterAttributeFlags &&
+                       (ExtendedParameters[i].ULong64 & MEM_EXTENDED_PARAMETER_EC_CODE) != 0;
+  }
+
+  if (!BaseAddress && !IsGeneratedCode) {
     // Add address requirements for WOW64 to limit allocations to outside the 32-bit user address space
     auto* NewExtParams = reinterpret_cast<MEM_EXTENDED_PARAMETER*>(alloca((ParameterCount + 1) * sizeof(MEM_EXTENDED_PARAMETER)));
     if (ExtendedParameters && ParameterCount > 0) {

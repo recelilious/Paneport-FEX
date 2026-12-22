@@ -38,6 +38,18 @@ FEX_DEFAULT_VISIBILITY extern bool JITDualMapped;
 // How many bytes of generated code the host can hold at once, or 0 when it sets no limit.
 FEX_DEFAULT_VISIBILITY extern size_t JITCodeLimit;
 
+// Some hosts never let a thread write to memory that holds generated code while it may execute
+// that memory, macOS on Apple silicon among them. The frontend for such a host installs this hook,
+// which makes that memory writable for the calling thread (false) or executable again (true).
+using JITWriteProtectPtr = void (*)(bool Protect);
+FEX_DEFAULT_VISIBILITY extern JITWriteProtectPtr JITWriteProtect;
+
+// Whether the host has special memory for generated code, which it gives only to an allocation that
+// asks for it: one of the hooks above is installed.
+inline bool JITMemoryIsSpecial() {
+  return JITDualMapped || JITWriteProtect != nullptr;
+}
+
 // The table of executable allocations with their write addresses. VirtualAlloc and VirtualFree
 // keep it; JITFindWriteDelta takes no lock, so an exception handler may call it.
 FEX_DEFAULT_VISIBILITY void JITRegisterAllocation(void* Exec, size_t Size);
@@ -86,7 +98,14 @@ FEX_DEFAULT_VISIBILITY void ClearHooks();
 inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Commit = true) {
   // Allocate top-down to avoid polluting the lower VA space, as even on 64-bit some programs (i.e. LuaJIT) require allocations below 4GB.
   DWORD Flags = (Commit ? MEM_COMMIT : 0) | MEM_RESERVE | MEM_TOP_DOWN;
-#ifdef ARCHITECTURE_arm64ec
+#ifndef ARCHITECTURE_arm64ec
+  // The attribute below also tells Paneport's Wine that the memory is for generated code, in a WoW64
+  // process too. Windows refuses it in a process that isn't ARM64EC, so only a host with special memory
+  // for generated code gets it here.
+  if (!Execute || !JITMemoryIsSpecial()) {
+    return ::VirtualAlloc(Base, Size, Flags, Execute ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
+  }
+#endif
   MEM_EXTENDED_PARAMETER Parameter {};
   if (Execute) {
     Parameter.Type = MemExtendedParameterAttributeFlags;
@@ -98,9 +117,6 @@ inline void* VirtualAlloc(void* Base, size_t Size, bool Execute = false, bool Co
     JITRegisterAllocation(Ptr, Size);
   }
   return Ptr;
-#else
-  return ::VirtualAlloc(Base, Size, Flags, Execute ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE);
-#endif
 }
 
 inline void* VirtualAlloc(size_t Size, bool Execute = false, bool Commit = true) {
@@ -191,12 +207,6 @@ inline void VirtualTHPControl(const void* Ptr, size_t Size, THPControl Control) 
 }
 
 #endif
-
-// Some hosts never let a thread write to memory that holds generated code while it may execute
-// that memory, macOS on Apple silicon among them. The frontend for such a host installs this hook,
-// which makes that memory writable for the calling thread (false) or executable again (true).
-using JITWriteProtectPtr = void (*)(bool Protect);
-FEX_DEFAULT_VISIBILITY extern JITWriteProtectPtr JITWriteProtect;
 
 /**
  * @brief Makes generated code writable for the current thread for the lifetime of the scope.
