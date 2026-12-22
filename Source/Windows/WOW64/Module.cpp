@@ -143,7 +143,8 @@ std::optional<FEX::Windows::CPUFeatures> CPUFeatures;
 std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
 std::optional<FEX::Windows::ImageTracker> ImageTracker;
 
-std::mutex ThreadCreationMutex;
+// Recursive, as an invalidation can come while a notification of the memory that it frees or changes still holds it.
+std::recursive_mutex ThreadCreationMutex;
 // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
 std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
 
@@ -440,6 +441,7 @@ public:
       Context::FlushThreadStateContext();
       Context::UnlockJITContext();
       ReturnRAX = static_cast<uint64_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
+      InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
       Context::LockJITContext();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
     } else if (Frame->State.rip == (uint64_t)BridgeInstrs::Syscall) {
@@ -452,6 +454,7 @@ public:
       Context::UnlockJITContext();
       Wow64ProcessPendingCrossProcessItems();
       ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
+      InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
       Context::LockJITContext();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
     }
@@ -475,6 +478,7 @@ public:
   }
 
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+    std::scoped_lock Lock(ThreadCreationMutex);
     InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
   }
 
@@ -490,8 +494,13 @@ public:
     return InvalidationTracker->QueryExecutableRange(Address);
   }
 
+  bool NeedsCodeValidation(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+    return InvalidationTracker->NeedsCodeValidation(Start, Length);
+  }
+
   void PreCompile() override {
     Wow64ProcessPendingCrossProcessItems();
+    InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
   }
 };
 
@@ -751,8 +760,9 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
       std::scoped_lock Lock(ThreadCreationMutex);
       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
       if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, *Exception)) {
+        const auto [TrapBase, TrapSize] = InvalidationTracker->GetTrapInterval(FaultAddress);
         if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
-            CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+            CTX->IsAddressInCurrentBlock(Thread, TrapBase, TrapSize)) {
           Context::ReconstructThreadState(Context);
           LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
                             Thread->CurrentFrame->State.rip, FaultAddress);

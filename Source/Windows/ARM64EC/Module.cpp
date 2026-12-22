@@ -92,6 +92,10 @@ uint64_t WineNtAllocateVirtualMemorySyscallId;
 uint64_t WineNtProtectVirtualMemorySyscallId;
 uint64_t WineNtRaiseExceptionSyscallId;
 
+// Paneport: points to a value that isn't 0 while Wine has a lost watch to report, see Module.S
+static constexpr LONG NoLostCodeWatches {};
+const LONG* LostCodeWatchCount = &NoLostCodeWatches;
+
 NTSTATUS NtContinueNative(ARM64_NT_CONTEXT* NativeContext, BOOLEAN Alert);
 NTSTATUS NtAllocateVirtualMemoryNative(HANDLE, PVOID*, ULONG_PTR, SIZE_T*, ULONG, ULONG);
 NTSTATUS NtProtectVirtualMemoryNative(HANDLE, PVOID*, SIZE_T*, ULONG, ULONG*);
@@ -168,6 +172,22 @@ std::pair<NTSTATUS, ThreadCPUArea> GetThreadCPUArea(HANDLE Thread) {
 ThreadCPUArea GetCPUArea() {
   return ThreadCPUArea(NtCurrentTeb());
 }
+
+class ScopedCallbackDisable {
+private:
+  bool Prev;
+
+public:
+  ScopedCallbackDisable() {
+    const auto CPUArea = GetCPUArea();
+    Prev = CPUArea.Area->InSyscallCallback;
+    CPUArea.Area->InSyscallCallback = true;
+  }
+
+  ~ScopedCallbackDisable() {
+    GetCPUArea().Area->InSyscallCallback = Prev;
+  }
+};
 
 FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Thread) {
   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
@@ -608,6 +628,10 @@ public:
   }
 
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+    // Code that fails its validation comes here straight from the JIT. The invalidation frees memory, and the notification of
+    // that would lock both mutexes again.
+    ScopedCallbackDisable Guard;
+    std::scoped_lock Lock(ThreadCreationMutex);
     InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
   }
 
@@ -623,14 +647,26 @@ public:
     return InvalidationTracker->QueryExecutableRange(Address);
   }
 
+  bool NeedsCodeValidation(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+    return InvalidationTracker->NeedsCodeValidation(Start, Length);
+  }
+
   void PreCompile() override {
     ProcessPendingCrossProcessEmulatorWork();
+    InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
   }
 };
 } // namespace Exception
 
+// Called by native code that enters the JIT while there are lost watches to handle or another thread handles them, see Module.S
+extern "C" void HandleLostCodeWatches() {
+  ScopedCallbackDisable Guard;
+  InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
+}
+
 extern "C" void SyncThreadContext(CONTEXT* Context) {
   ProcessPendingCrossProcessEmulatorWork();
+  HandleLostCodeWatches();
   auto* Thread = GetCPUArea().ThreadState();
   // All other EFlags bits are lost when converting to/from an ARM64EC context, so merge them in from the current JIT state.
   // This is advisable over dropping their values as thread suspend/resume uses this function, and that can happen at any point in guest code.
@@ -698,6 +734,9 @@ NTSTATUS ProcessInit() {
   CTX->InitCore();
   Exception::HandlerConfig.emplace(*CTX);
   InvalidationTracker.emplace(*CTX, Threads);
+  if (const auto* Count = InvalidationTracker->GetLostCodeWatchCount()) {
+    LostCodeWatchCount = Count;
+  }
   ImageTracker.emplace(*CTX, false);
 
   auto MainModule = reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->ImageBaseAddress;
@@ -732,22 +771,6 @@ NTSTATUS ProcessInit() {
 }
 
 void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {}
-
-class ScopedCallbackDisable {
-private:
-  bool Prev;
-
-public:
-  ScopedCallbackDisable() {
-    const auto CPUArea = GetCPUArea();
-    Prev = CPUArea.Area->InSyscallCallback;
-    CPUArea.Area->InSyscallCallback = true;
-  }
-
-  ~ScopedCallbackDisable() {
-    GetCPUArea().Area->InSyscallCallback = Prev;
-  }
-};
 
 // Returns true if exception dispatch should be halted and the execution context restored to NativeContext
 bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
@@ -790,9 +813,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
 
     std::scoped_lock Lock(ThreadCreationMutex);
     if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, *Exception)) {
+      const auto [TrapBase, TrapSize] = InvalidationTracker->GetTrapInterval(FaultAddress);
       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
       if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
-          CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+          CTX->IsAddressInCurrentBlock(Thread, TrapBase, TrapSize)) {
         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
         Exception::ReconstructThreadState(Thread, *NativeContext);
         LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", NativeContext->Pc,

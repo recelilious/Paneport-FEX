@@ -18,6 +18,9 @@ namespace FEXCore::Context {
 class Context;
 }
 
+// 1 while a thread invalidates code whose watch was lost, 0 otherwise. The ARM64EC assembly reads it as well.
+extern "C" LONG HandlingLostCodeWatches;
+
 namespace FEX::Windows {
 /**
  * @brief Handles SMC and regular code invalidation
@@ -37,6 +40,42 @@ public:
   void ReprotectRWXIntervals(uint64_t Address, uint64_t Size);
   // Handles the fault of a write to a trapped page, and returns false for every other access violation.
   bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const EXCEPTION_RECORD& Exception);
+
+  // Returns the aligned interval that a trapped write to `Address` makes writable, all of whose code was invalidated.
+  std::pair<uint64_t, uint64_t> GetTrapInterval(uint64_t Address) const {
+    return {Address & ~(TrapSize - 1), TrapSize};
+  }
+
+  // Invalidates the code of the pages that Wine stopped watching without asking, because a system call wrote to them. A thread
+  // that made a system call must do this before it runs translated code again. If another thread is at it, this waits until
+  // that one is done, as its page may be the one that this thread's system call wrote to.
+  // NOTE: `ThreadsMutex` protects `Threads` and is only locked if there are any.
+  template<typename Mutex>
+  void HandleLostCodeWatches(Mutex& ThreadsMutex) {
+    // The order matters: Wine's count drops after HandlingLostCodeWatches was set.
+    if (!LostCodeWatchCount ||
+        (!__atomic_load_n(LostCodeWatchCount, __ATOMIC_ACQUIRE) && !__atomic_load_n(&HandlingLostCodeWatches, __ATOMIC_ACQUIRE))) {
+      return;
+    }
+
+    std::scoped_lock Lock(ThreadsMutex);
+    __atomic_store_n(&HandlingLostCodeWatches, 1, __ATOMIC_SEQ_CST);
+    void* Address;
+    SIZE_T Size;
+    while (WineGetLostCodeWatch(&Address, &Size) == 0) {
+      HandleLostCodeWatch(reinterpret_cast<uint64_t>(Address), Size);
+    }
+    __atomic_store_n(&HandlingLostCodeWatches, 0, __ATOMIC_RELEASE);
+  }
+
+  // Points to a value that isn't 0 while there is something for HandleLostCodeWatches to do, or null if there never is.
+  const LONG* GetLostCodeWatchCount() const {
+    return LostCodeWatchCount;
+  }
+
+  // Returns true if writes to the interval aren't trapped any longer, and the code there must be checked each time it runs.
+  // NOTE: CodeInvalidationMutex must be locked shared from this call until the code was added to the lookup cache.
+  bool NeedsCodeValidation(uint64_t Address, uint64_t Size);
 
   // Returns the address that Windows reports for a failed instruction fetch at `RIP`: its first byte that isn't executable.
   uint64_t GetExecuteFaultAddress(uint64_t RIP);
@@ -58,6 +97,12 @@ private:
   // and any code in the range will be invalidated before protection as RWX, otherwise protects as RX if false.
   bool ProtectRWXIntervalsInternal(uint64_t Address, uint64_t Size, bool ForWriteLocked);
 
+  // Makes writes to the interval fault through Wine's watch, except on the pages that need code validation.
+  // NOTE: Must be called with IntervalsLock held.
+  void WatchInterval(uint64_t Address, uint64_t Size);
+  void HandleLostCodeWatch(uint64_t Address, uint64_t Size);
+  void CountTrappedWrite(uint64_t Address);
+
   // Returns the correct protection for trapping (removing write) or untrapping (restoring write) an RWX interval.
   // For DEP-promoted regions (originally non-exec), uses PAGE_READONLY/PAGE_READWRITE instead of PAGE_EXECUTE_READ/PAGE_EXECUTE_READWRITE.
   // NOTE: Must be called with IntervalsLock held.
@@ -72,6 +117,21 @@ private:
   bool SMCDetectionDisabled {false};                    // Protected by IntervalsLock
   bool DEPDisabled {false};                             // Protected by IntervalsLock
   FEXCore::IntervalList<uint64_t> DEPPromotedIntervals; // Protected by IntervalsLock
+
+  // Paneport's Wine can watch code for writes. Where the host's pages are larger than the guest's, as on Apple silicon, a
+  // host page stays writable while any of the guest's pages in it is, so taking the write permission from the guest's page
+  // with the code doesn't trap every write to it. The watch does, whatever the guest's other pages there are, and leaves
+  // the protections that the guest sees as they are. Null with any other Wine.
+  NTSTATUS (*WineWatchCode)(void** Address, SIZE_T* Size) {};
+  NTSTATUS (*WineUnwatchCode)(void* Address, SIZE_T Size) {};
+  NTSTATUS (*WineGetLostCodeWatch)(void** Address, SIZE_T* Size) {};
+  const LONG* LostCodeWatchCount {};
+  uint64_t TrapSize; // The unit in which writes are trapped: a page of the guest, or one of the host with Wine's watch
+
+  // Each trapped write drops all the code of its host page, so a guest that keeps data beside code that runs all the time
+  // would only translate. A host page with this many trapped writes isn't watched any longer: its code checks itself.
+  static constexpr uint32_t MaxTrappedWrites = 1024;
+  std::unordered_map<uint64_t, uint32_t> TrappedWrites; // By host page, protected by IntervalsLock
 
   bool MonoBackpatcherDetectionPending {false};
   uint64_t MonoBase {0};
