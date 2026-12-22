@@ -7,6 +7,8 @@
 #include <shared_mutex>
 #include <unordered_map>
 #include <string_view>
+#include <windef.h>
+#include <winternl.h>
 
 namespace FEXCore::Core {
 struct InternalThreadState;
@@ -33,7 +35,11 @@ public:
   InvalidateContainingSectionResult InvalidateContainingSection(uint64_t Address, bool Free);
   void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free);
   void ReprotectRWXIntervals(uint64_t Address, uint64_t Size);
-  bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress);
+  // Handles the fault of a write to a trapped page, and returns false for every other access violation.
+  bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, const EXCEPTION_RECORD& Exception);
+
+  // Returns the address that Windows reports for a failed instruction fetch at `RIP`: its first byte that isn't executable.
+  uint64_t GetExecuteFaultAddress(uint64_t RIP);
 
   // Unprotects any RWX intervals in the input interval and invalidates code
   // NOTE: CodeInvalidationMutex must be locked when calling this, and if true is returned, kept locked until the write ends.

@@ -216,7 +216,14 @@ void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size)
   ProtectRWXIntervalsInternal(Address, Size, false);
 }
 
-bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc, uint64_t FaultAddress) {
+bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPc, const EXCEPTION_RECORD& Exception) {
+  // Only writes are trapped. The execute fault that FEX raises itself for code that it can't fetch has an address in an RWX
+  // interval as well, and to drop its translation and run it again would raise it again without end.
+  if (Exception.ExceptionInformation[0] != EXCEPTION_WRITE_FAULT) {
+    return false;
+  }
+  const auto FaultAddress = static_cast<uint64_t>(Exception.ExceptionInformation[1]);
+
   const auto [NeedsInvalidate, UntrapProt] = [&](uint64_t Address) -> std::pair<bool, ULONG> {
     std::shared_lock Lock(IntervalsLock);
     if (!RWXIntervals.Query(Address).Enclosed) {
@@ -246,6 +253,22 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
 
 bool InvalidationTracker::BeginUntrackedWriteLocked(uint64_t Address, uint64_t Size) {
   return ProtectRWXIntervalsInternal(Address, Size, true);
+}
+
+uint64_t InvalidationTracker::GetExecuteFaultAddress(uint64_t RIP) {
+  static constexpr uint64_t MaxInstSize = 15;
+
+  std::shared_lock Lock(IntervalsLock);
+  for (uint64_t Address = RIP; Address - RIP < MaxInstSize;) {
+    const auto Query = XIntervals.Query(Address);
+    if (!Query.Enclosed) {
+      return Address;
+    }
+    Address = Query.Interval.End;
+  }
+
+  // Another thread made the code executable in the meantime.
+  return RIP;
 }
 
 FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
