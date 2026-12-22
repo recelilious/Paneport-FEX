@@ -41,6 +41,10 @@ $end_info$
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 #include <sys/types.h>
 #include <utility>
 
@@ -112,6 +116,70 @@ private:
 };
 } // namespace
 
+#ifndef _WIN32
+// Runs a 32-bit test in a window of host memory, as a frontend does that sets a guest memory base.
+//
+// Set the environment variable TESTHARNESS_GUEST_WINDOW=1 to use it. A test must have the same result as without it.
+namespace GuestWindow {
+static uint64_t Base {};
+
+static bool Requested() {
+  const char* Value = getenv("TESTHARNESS_GUEST_WINDOW");
+  return Value && std::string_view {Value} == "1";
+}
+
+static bool Reserve() {
+  constexpr uint64_t WINDOW_SIZE = 1ULL << 32;
+  constexpr uint64_t GUARD_SIZE = 64 * 1024;
+
+  // Everything around the window that this reserves stays inaccessible, so an access without the base faults, and so
+  // does one that doesn't wrap at 4 GB.
+  void* Memory = ::mmap(nullptr, WINDOW_SIZE * 2 + GUARD_SIZE * 2, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+  if (Memory == MAP_FAILED) {
+    return false;
+  }
+
+  Base = FEXCore::AlignUp(reinterpret_cast<uint64_t>(Memory) + GUARD_SIZE, WINDOW_SIZE);
+  return true;
+}
+
+static void* Map(uint64_t GuestAddress, size_t Size) {
+  void* Address = reinterpret_cast<void*>(Base + GuestAddress);
+  void* Result = ::mmap(Address, Size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0);
+  LOGMAN_THROW_A_FMT(Result == Address, "Map Memory mmap failed");
+  return Result;
+}
+
+// The Linux syscall handler tracks and protects guest memory at its guest address, so it can't do that here. It gets the
+// syscalls, where those of the tests don't take pointers, and requests that need no access to memory. Without memory
+// tracking, only FEX_SMCCHECKS=full detects modified code.
+class SyscallHandler final : public FEXCore::HLE::SyscallHandler {
+public:
+  explicit SyscallHandler(FEXCore::HLE::SyscallHandler* Handler)
+    : Handler {Handler} {}
+
+  void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) override {
+    Handler->HandleSyscall(Frame);
+  }
+
+  void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
+    Handler->InvalidateGuestCodeRange(Thread, Start, Length);
+  }
+
+  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
+    return {0, 1ULL << 32, true};
+  }
+
+  std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
+    return std::nullopt;
+  }
+
+private:
+  FEXCore::HLE::SyscallHandler* Handler;
+};
+} // namespace GuestWindow
+#endif
+
 namespace LongJumpHandler {
 static jmp_buf LongJump {};
 static bool DidFault {};
@@ -122,7 +190,7 @@ void RegisterLongJumpHandler(FEX::HLE::SignalDelegator* Handler) {
     SIGSEGV,
     [](FEXCore::Core::InternalThreadState* Thread, int Signal, void* info, void* ucontext) {
       constexpr uint8_t HLT = 0xF4;
-      if (reinterpret_cast<uint8_t*>(Thread->CurrentFrame->State.rip)[0] != HLT) {
+      if (reinterpret_cast<uint8_t*>(GuestWindow::Base + Thread->CurrentFrame->State.rip)[0] != HLT) {
         DidFault = true;
         return false;
       }
@@ -234,6 +302,11 @@ int main(int argc, char** argv, char** const envp) {
 #ifndef _WIN32
   fextl::unique_ptr<FEX::HLE::MemAllocator> Allocator;
 
+  if (!Loader.Is64BitMode() && GuestWindow::Requested() && !GuestWindow::Reserve()) {
+    LogMan::Msg::EFmt("Couldn't reserve memory for the guest window");
+    return -1;
+  }
+
   if (!Loader.Is64BitMode()) {
     // Setup our userspace allocator
     const auto PageSize = sysconf(_SC_PAGESIZE);
@@ -311,7 +384,13 @@ int main(int argc, char** argv, char** const envp) {
   auto SyscallHandler = Loader.Is64BitMode() ? FEX::HLE::x64::CreateHandler(CTX.get(), SignalDelegation.get(), nullptr) :
                                                FEX::HLE::x32::CreateHandler(CTX.get(), SignalDelegation.get(), nullptr, std::move(Allocator));
 
+  GuestWindow::SyscallHandler WindowSyscallHandler {SyscallHandler.get()};
+
   auto DoMmap = [&](uint64_t Address, size_t Size) -> void* {
+    if (GuestWindow::Base) {
+      return GuestWindow::Map(Address, Size);
+    }
+
     void* Result = SyscallHandler->GuestMmap(nullptr, (void*)Address, Size, PROT_READ | PROT_WRITE | PROT_EXEC,
                                              MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0);
     LOGMAN_THROW_A_FMT(Result == reinterpret_cast<void*>(Address), "Map Memory mmap failed");
@@ -331,6 +410,14 @@ int main(int argc, char** argv, char** const envp) {
   CTX->SetSignalDelegator(SignalDelegation.get());
   CTX->SetSyscallHandler(SyscallHandler.get());
 
+#ifndef _WIN32
+  if (GuestWindow::Base) {
+    LogMan::Msg::IFmt("Guest window at 0x{:x}", GuestWindow::Base);
+    CTX->SetSyscallHandler(&WindowSyscallHandler);
+    CTX->SetGuestMemoryBase(GuestWindow::Base);
+  }
+#endif
+
   if (!CTX->InitCore()) {
     return 1;
   }
@@ -339,7 +426,12 @@ int main(int argc, char** argv, char** const envp) {
     LongJumpHandler::RegisterLongJumpHandler(SignalDelegation.get());
 
     // Run through FEX
-    if (!Loader.MapMemory(DoMmap)) {
+#ifndef _WIN32
+    const uint64_t GuestMemoryBase = GuestWindow::Base;
+#else
+    const uint64_t GuestMemoryBase = 0;
+#endif
+    if (!Loader.MapMemory(DoMmap, GuestMemoryBase)) {
       // failed to map
       LogMan::Msg::EFmt("Failed to map {}-bit elf file.", Loader.Is64BitMode() ? 64 : 32);
       return -ENOEXEC;

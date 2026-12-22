@@ -282,11 +282,11 @@ public:
     return regions;
   }
 
-  void LoadMemory() {
+  void LoadMemory(uint64_t GuestMemoryBase) {
     uintptr_t DataOffset = BaseConfig.OptionMemDataOffset;
     for (unsigned i = 0; i < BaseConfig.OptionMemDataCount; ++i) {
       MemDataStructBase* MemData = reinterpret_cast<MemDataStructBase*>(RawConfigFile.data() + DataOffset);
-      memcpy(reinterpret_cast<void*>(MemData->address), &MemData->data, MemData->length);
+      memcpy(reinterpret_cast<void*>(GuestMemoryBase + MemData->address), &MemData->data, MemData->length);
       DataOffset += sizeof(MemDataStructBase) + MemData->length;
     }
   }
@@ -466,7 +466,8 @@ public:
     return RIP;
   }
 
-  bool MapMemory(const std::function<void*(uint64_t, size_t)>& DoMMap) {
+  // DoMMap takes a guest address and returns where the memory is, which is GuestMemoryBase bytes higher.
+  bool MapMemory(const std::function<void*(uint64_t, size_t)>& DoMMap, uint64_t GuestMemoryBase = 0) {
     bool LimitedSize = true;
     auto AllocPageSize = sysconf(_SC_PAGESIZE);
     if (AllocPageSize <= 0) {
@@ -497,8 +498,8 @@ public:
     // Special magic DOS area that starts at 0x1'0000
     auto ASMPtr = DoMMap(1, 0x110000 - 1);
 #endif
-    LOGMAN_THROW_A_FMT((uint64_t)ASMPtr == Code_start_page, "Couldn't allocate code at expected page: 0x{:x} != 0x{:x}", (uint64_t)ASMPtr,
-                       Code_start_page);
+    LOGMAN_THROW_A_FMT((uint64_t)ASMPtr == GuestMemoryBase + Code_start_page, "Couldn't allocate code at expected page: 0x{:x} != 0x{:x}",
+                       (uint64_t)ASMPtr, GuestMemoryBase + Code_start_page);
     memcpy(ASMPtr, RawASMFile.data(), RawASMFile.size());
     RIP = Code_start_page;
 
@@ -512,15 +513,15 @@ public:
       DoMMap(STACK_OFFSET, StackSize());
     }
 
-    LoadMemory();
+    LoadMemory(GuestMemoryBase);
 
     return true;
   }
 
-  void LoadMemory() {
+  void LoadMemory(uint64_t GuestMemoryBase) {
     // Memory base here starts at the start location we passed back with GetLayout()
     // This will write at [CODE_START_RANGE + 0, RawFile.size() )
-    Config.LoadMemory();
+    Config.LoadMemory(GuestMemoryBase);
   }
 
   fextl::vector<std::pair<std::string_view, std::string_view>> GetEnvironmentOptions() {
