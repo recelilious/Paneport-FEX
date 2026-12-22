@@ -37,8 +37,22 @@ static void SleepThread(FEXCore::Context::ContextImpl* CTX, FEXCore::Core::CpuSt
 
 constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 4;
 
+// The dispatcher is the first generated code of a process, so a host that gives no memory for
+// generated code shows itself here.
+static void* AllocateDispatcherCode() {
+  void* Ptr = FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true);
+#ifdef _WIN32
+  if (!Ptr) {
+    ERROR_AND_DIE_FMT("Couldn't allocate {} bytes for the dispatcher: error {}. The host holds at most {} bytes of generated code (0: no "
+                      "limit)",
+                      MAX_DISPATCHER_CODE_SIZE, ::GetLastError(), FEXCore::Allocator::JITCodeLimit);
+  }
+#endif
+  return Ptr;
+}
+
 Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
-  : Arm64Emitter(ctx, FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true), MAX_DISPATCHER_CODE_SIZE)
+  : Arm64Emitter(ctx, AllocateDispatcherCode(), MAX_DISPATCHER_CODE_SIZE)
   , CTX {ctx} {
   {
     FEXCore::Allocator::JITWriteScope WriteScope;

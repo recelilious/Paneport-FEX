@@ -41,6 +41,19 @@ namespace FEXCore::CPU {
 //    A subroutine invocation must preserve the contents of the registers
 //    r19-r29 and SP.
 
+// Paneport: x18 holds nothing on Apple systems, whose kernel zeroes it on every return to user
+// mode, so no register set of the ARM64EC JIT and none of the 32-bit JIT may name it. The 64-bit
+// sets that aren't ARM64EC's do; no Windows frontend uses them.
+template<size_t N>
+constexpr bool HoldsX18(const std::array<ARMEmitter::Register, N>& Regs) {
+  for (auto Reg : Regs) {
+    if (Reg.Idx() == 18) {
+      return true;
+    }
+  }
+  return false;
+}
+
 namespace x64 {
 #ifndef ARCHITECTURE_arm64ec
   // All but x19 and x29 are caller saved
@@ -178,17 +191,6 @@ namespace x64 {
     // None
   };
 
-  // Paneport: x18 holds nothing on Apple systems, whose kernel zeroes it on every return to user
-  // mode, so no register set of the ARM64EC JIT may name it.
-  template<size_t N>
-  constexpr bool HoldsX18(const std::array<ARMEmitter::Register, N>& Regs) {
-    for (auto Reg : Regs) {
-      if (Reg.Idx() == 18) {
-        return true;
-      }
-    }
-    return false;
-  }
   static_assert(!HoldsX18(SRA) && !HoldsX18(PreserveAll_SRA) && !HoldsX18(RA) && !HoldsX18(PreserveAll_Dynamic) && !HoldsX18(NotPreserved_Dynamic),
                 "The ARM64EC JIT must not use x18");
   static_assert(TMP1.Idx() != 18 && TMP2.Idx() != 18 && TMP3.Idx() != 18 && TMP4.Idx() != 18 && STATE.Idx() != 18 && REG_PF.Idx() != 18 &&
@@ -372,6 +374,12 @@ namespace x32 {
 
     ARMEmitter::VReg::v24, ARMEmitter::VReg::v25, ARMEmitter::VReg::v26, ARMEmitter::VReg::v27, ARMEmitter::VReg::v28,
     ARMEmitter::VReg::v29, ARMEmitter::VReg::v30, ARMEmitter::VReg::v31};
+
+  static_assert(!HoldsX18(SRA) && !HoldsX18(PreserveAll_SRA) && !HoldsX18(RA) && !HoldsX18(PreserveAll_Dynamic) && !HoldsX18(NotPreserved_Dynamic),
+                "The 32-bit JIT must not use x18");
+  static_assert(TMP1.Idx() != 18 && TMP2.Idx() != 18 && TMP3.Idx() != 18 && TMP4.Idx() != 18 && STATE.Idx() != 18 && REG_PF.Idx() != 18 &&
+                  REG_AF.Idx() != 18 && REG_CALLRET_SP.Idx() != 18,
+                "The 32-bit JIT must not use x18");
 } // namespace x32
 
 // We want vixl to not allocate a default buffer. Jit and dispatcher will manually create one.
