@@ -1026,6 +1026,14 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
       PendingTargetLabel = nullptr;
 
       BindOrRestart(Target);
+
+      if (BlockIROp->LoopHeader) {
+        // The guest's conditional jumps back to this block don't check for a pending suspension, and a loop of them may
+        // never leave the block's code. Check here and not at the jump: every guest register is in its place, and the
+        // instructions before the jump, which can have changed them (LOOP), have run completely.
+        DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+        EmitSuspendInterruptCheck();
+      }
     }
 
     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
