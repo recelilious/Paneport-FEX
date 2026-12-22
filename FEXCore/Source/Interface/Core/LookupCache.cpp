@@ -71,8 +71,10 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
 }
 
 LookupCache::~LookupCache() {
-  FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(PagePointer), TotalCacheSize);
+  // The mark goes while the range is still reserved. Once it is free, a thread that starts can reserve the same range and mark it,
+  // and removing the mark then would take it from that thread, whose first lookup would fault on memory that nothing commits.
   ctx->SyscallHandler->UnmarkOvercommitRange(PagePointer, TotalCacheSize);
+  FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(PagePointer), TotalCacheSize);
 
   // No need to free BlockLinks map.
   // These will get freed when their memory allocators are deallocated.
