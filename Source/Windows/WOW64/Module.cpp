@@ -773,6 +773,9 @@ extern "C" void BTCpuSimulateImpl(CONTEXT* entry_context) {
   TLS.EntryContext() = entry_context;
   TLS.CachedCallRetSp() = TLS.ThreadState()->CurrentFrame->State.callret_sp;
 
+  // A system call can come back to guest code before it returns, for a callback, an APC or an exception.
+  InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
+
   Context::LockJITContext();
   CTX->ExecuteThread(TLS.ThreadState());
   Context::UnlockJITContext();
