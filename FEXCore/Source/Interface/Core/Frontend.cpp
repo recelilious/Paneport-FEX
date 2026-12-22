@@ -11,6 +11,7 @@ $end_info$
 #include "Interface/Core/OpcodeDispatcher.h"
 #include "Interface/Core/X86Tables/X86Tables.h"
 #include "Interface/Core/LookupCache.h"
+#include "Utils/crc32.h"
 
 #include <array>
 #include <algorithm>
@@ -88,6 +89,15 @@ Decoder::Decoder(FEXCore::Core::InternalThreadState* Thread)
   }
 }
 
+void Decoder::AddCodePage(uint64_t Page) {
+  CurrentCodePage = Page;
+  if (BlockInfo.CodePages.insert(Page).second) {
+    // Writes to the page must be tracked before its code is read. Another thread could otherwise change what was already
+    // decoded before the block gets into the lookup cache, and nobody would notice.
+    CTX->SyscallHandler->MarkGuestExecutableRange(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
+  }
+}
+
 bool Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
   // Check for wraparound
   if (Address + Size < Address) {
@@ -145,6 +155,9 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
   LastFieldReadSize = Size;
   if (CheckRangeExecutable(Address, Size)) {
     std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
+    if (InstructionSize + Size <= MAX_INST_SIZE) {
+      std::memcpy(&Instruction[InstructionSize], &Res, Size);
+    }
   } else {
     HitNonExecutableRange = true;
     // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
@@ -665,6 +678,9 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
   LOGMAN_THROW_A_FMT(Bytes == 0, "Inst at 0x{:x}: 0x{:04x} '{}' Had an instruction of size {} with {} remaining", DecodeInst->PC,
                      DecodeInst->OP, DecodeInst->TableInfo->Name ?: "UND", InstructionSize, Bytes);
   DecodeInst->InstSize = InstructionSize;
+  if (InstructionSize <= MAX_INST_SIZE) {
+    DecodeInst->GuestCRC = FEXCore::Utils::crc32(Instruction.data(), InstructionSize);
+  }
   return DecodedBlockStatus::SUCCESS;
 }
 
@@ -1086,6 +1102,7 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
     const auto InstSize = DecodeInst->InstSize;
     DecodeInst->TableInfo = nullptr;
     DecodeInst->InstSize = 0;
+    DecodeInst->GuestCRC = 0;
 
     // A decode error can be caused by substituting zero for an inaccessible
     // instruction byte, so the instruction fetch fault takes priority.
@@ -1596,13 +1613,11 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
       }
 
       if (OpMinPage != CurrentCodePage) {
-        CurrentCodePage = OpMinPage;
-        BlockInfo.CodePages.insert(CurrentCodePage);
+        AddCodePage(OpMinPage);
       }
 
       if (OpMaxPage != CurrentCodePage) {
-        CurrentCodePage = OpMaxPage;
-        BlockInfo.CodePages.insert(CurrentCodePage);
+        AddCodePage(OpMaxPage);
       }
 
       LastFieldReadSize = 0;
@@ -1784,9 +1799,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
   // Entry is a jump target
   BlocksToDecode = {PC};
 
-  CurrentCodePage = PC & FEXCore::Utils::FEX_PAGE_MASK;
-
-  BlockInfo.CodePages = {CurrentCodePage};
+  BlockInfo.CodePages.clear();
+  AddCodePage(PC & FEXCore::Utils::FEX_PAGE_MASK);
 
   EntryBlock = true;
   FinalInstruction = false;
