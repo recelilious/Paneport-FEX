@@ -325,6 +325,7 @@ DEF_OP(Thunk) {
 
 DEF_OP(ValidateCode) {
   auto Op = IROp->C<IR::IROp_ValidateCode>();
+  LOGMAN_THROW_A_FMT(Op->CodeLength != 0, "Without any bytes to check, the result would be that of an unset register");
   auto Base = GetReg(Op->Address);
   int len = Op->CodeLength;
 

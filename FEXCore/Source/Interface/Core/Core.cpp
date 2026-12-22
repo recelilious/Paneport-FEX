@@ -605,8 +605,14 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       // Reset any block-specific state
       Thread->OpDispatcher->StartNewBlock();
 
+      // An instruction that couldn't be decoded ends its block, but isn't in the block's size. What was read of it needs the check too.
+      uint64_t ReadLength = Block.Size;
+      if (Block.NumInstructions) {
+        const auto& LastInst = Block.DecodedInstructions[Block.NumInstructions - 1];
+        ReadLength += LastInst.InstSize ? 0 : LastInst.GuestCRCSize;
+      }
       const bool ValidateCode = Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection ||
-                                SyscallHandler->NeedsCodeValidation(Thread, Block.Entry, Block.Size);
+                                SyscallHandler->NeedsCodeValidation(Thread, Block.Entry, ReadLength);
 
       const uint64_t InstsInBlock = Block.NumInstructions;
       if (InstsInBlock == 0) {
@@ -655,16 +661,17 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
         }
 
-        if (ValidateCode) {
+        // There is nothing to compare if not a single byte could be read. The block is dropped when such memory becomes executable.
+        const uint8_t CheckedSize = DecodedInfo->GuestCRCSize ? DecodedInfo->GuestCRCSize : DecodedInfo->InstSize;
+        if (ValidateCode && CheckedSize) {
           auto ExistingCodePtr = GuestToHost<uint8_t>(InstAddress);
           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
 
           // The code in memory may have changed since it was decoded, so take the checksum of what was decoded if there is one.
-          auto Value = DecodedInfo->GuestCRC ? DecodedInfo->GuestCRC : FEXCore::Utils::crc32(ExistingCodePtr, DecodedInfo->InstSize);
-          auto CRC = WantsDiskCachePatching ?
-                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, InstAddress, DecodedInfo->InstSize) :
-                       Thread->OpDispatcher->Constant(Value);
-          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, DecodedInfo->InstSize);
+          auto Value = DecodedInfo->GuestCRCSize ? DecodedInfo->GuestCRC : FEXCore::Utils::crc32(ExistingCodePtr, CheckedSize);
+          auto CRC = WantsDiskCachePatching ? Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, InstAddress, CheckedSize) :
+                                              Thread->OpDispatcher->Constant(Value);
+          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, CheckedSize);
 
           auto InvalidateCodeCond = Thread->OpDispatcher->CondJump(CodeChanged);
 
