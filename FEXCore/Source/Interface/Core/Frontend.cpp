@@ -1368,7 +1368,7 @@ const Decoder::DecodeStream Decoder::AdjustAddrForSpecialRegion(const uint8_t* _
 
   return DecodeStream {
     .InstStream = _InstStream - EntryPoint + RIP,
-    .AdjustedInstStream = _InstStream - EntryPoint + RIP,
+    .AdjustedInstStream = CTX->GuestToHost<const uint8_t>(reinterpret_cast<uint64_t>(_InstStream) - EntryPoint + RIP),
   };
 }
 

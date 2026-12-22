@@ -523,6 +523,11 @@ void Dispatcher::EmitDispatcher() {
 
     // Store the trampoline to the guest stack
     // Guest stack is now correctly misaligned after a regular call instruction
+    if (HasGuestMemoryBase) {
+      // The static registers, and the base with them, aren't loaded yet.
+      ldr(REG_GUEST_BASE.X(), STATE_PTR(CpuStateFrame, GuestMemoryBase));
+      add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r2, REG_GUEST_BASE, ARMEmitter::Reg::r2, ARMEmitter::ExtendedType::UXTW, 0);
+    }
     str(ARMEmitter::XReg::x0, ARMEmitter::Reg::r2, 0);
 
     // Store RIP to the context state

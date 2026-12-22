@@ -257,6 +257,19 @@ public:
   uint64_t GetSharedUserDataAddress() const {
     return SharedUserDataAddress;
   }
+
+  void SetGuestMemoryBase(uint64_t Base) override;
+
+  uint64_t GetGuestMemoryBase() const override {
+    return GuestMemoryBase;
+  }
+
+  // Where FEX itself finds the guest memory at GuestAddress.
+  template<typename T>
+  T* GuestToHost(uint64_t GuestAddress) const {
+    return reinterpret_cast<T*>(GuestMemoryBase + GuestAddress);
+  }
+
   std::atomic<uint64_t>& GetMonoBackPatcherBlock() {
     return MonoBackpatcherBlock;
   }
@@ -525,6 +538,7 @@ private:
   std::atomic<uint64_t> MonoBackpatcherBlock;
 
   uint64_t SharedUserDataAddress {};
+  uint64_t GuestMemoryBase {};
 
   std::mutex CodeBufferListLock;
   fextl::vector<std::weak_ptr<CPU::CodeBuffer>> CodeBufferList;

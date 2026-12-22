@@ -32,6 +32,10 @@ namespace FEXCore::CPU {
 // Contains the address to the currently available CPU state
 constexpr auto STATE = ARMEmitter::XReg::x28;
 
+// Contains the guest memory base in 32-bit mode, if there is one (Context::SetGuestMemoryBase). The register allocator
+// has the register otherwise. Callee saved, so calls to C++ code preserve it.
+constexpr auto REG_GUEST_BASE = ARMEmitter::Reg::r19;
+
 #ifndef ARCHITECTURE_arm64ec
 // GPR temporaries. Only x3 can be used across spill boundaries
 // so if these ever need to change, be very careful about that.
@@ -137,6 +141,13 @@ protected:
   std::span<const ARMEmitter::VRegister> StaticFPRegisters {};
   std::span<const ARMEmitter::VRegister> GeneralFPRegisters {};
   uint32_t PairRegisters = 0;
+
+  // Whether generated code must add REG_GUEST_BASE to the address of every access to guest memory.
+#ifndef ARCHITECTURE_arm64ec
+  bool HasGuestMemoryBase {};
+#else
+  static constexpr bool HasGuestMemoryBase = false;
+#endif
 
   bool SupportCodeRelocations;
 

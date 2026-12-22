@@ -20,7 +20,6 @@ DEF_OP(CASPair) {
   auto Expected1 = GetReg(Op->ExpectedHi);
   auto Desired0 = GetReg(Op->DesiredLo);
   auto Desired1 = GetReg(Op->DesiredHi);
-  auto MemSrc = GetReg(Op->Addr);
 
   const auto EmitSize = IROp->ElementSize == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -45,7 +44,19 @@ DEF_OP(CASPair) {
     // ISA limitations. But by making them 64-bit, Firestorm can rename.
     mov(ARMEmitter::Size::i64Bit, CaspalDst0, Expected0);
     mov(ARMEmitter::Size::i64Bit, CaspalDst1, Expected1);
-    caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, MemSrc);
+
+    if (!HasGuestMemoryBase) {
+      caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, GetReg(Op->Addr));
+    } else if (Desired0 != TMP1) {
+      caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, GetGuestMemReg(Op->Addr, TMP1));
+    } else if (CaspalDst0 != TMP3) {
+      caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, GetGuestMemReg(Op->Addr, TMP3));
+    } else {
+      // All temporaries are taken, so use the register of the base. The base is 4 GB aligned, so clearing the low half
+      // restores it. If the access faults, whatever enters generated code next loads it again.
+      caspal(EmitSize, CaspalDst0, CaspalDst1, Desired0, Desired1, GetGuestMemReg(Op->Addr, REG_GUEST_BASE));
+      and_(ARMEmitter::Size::i64Bit, REG_GUEST_BASE, REG_GUEST_BASE, 0xFFFF'FFFF'0000'0000ULL);
+    }
 
     if (CaspalDst0 != Dst0) {
       mov(ARMEmitter::Size::i64Bit, Dst0, CaspalDst0);
@@ -58,6 +69,7 @@ DEF_OP(CASPair) {
     // clobber NZCV inside the hot loop and we can't replace cmp/ccmp/b.ne with
     // something NZCV-preserving without requiring an extra instruction.
     mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
+    const auto MemSrc = GetGuestMemReg(Op->Addr, TMP4);
 
     ARMEmitter::BackwardLabel LoopTop;
     ARMEmitter::ForwardLabel LoopNotExpected;
@@ -99,7 +111,8 @@ DEF_OP(CAS) {
 
   auto Expected = GetReg(Op->Expected);
   auto Desired = GetReg(Op->Desired);
-  auto MemSrc = GetReg(Op->Addr);
+  // TMP1 is free in every path below.
+  auto MemSrc = GetGuestMemReg(Op->Addr, TMP1);
   auto Dst = GetReg(Node);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -146,7 +159,8 @@ DEF_OP(AtomicSwap) {
                                                                                                                                  "d CAS "
                                                                                                                                  "size");
 
-  auto MemSrc = GetReg(Op->Addr);
+  // TMP1 is free in every path below.
+  auto MemSrc = GetGuestMemReg(Op->Addr, TMP1);
   auto Src = GetReg(Op->Value);
 
   const auto EmitSize = ConvertSize(IROp);
@@ -172,7 +186,8 @@ DEF_OP(AtomicFetchAdd) {
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
-  auto MemSrc = GetReg(Op->Addr);
+  // TMP1 is free in every path below.
+  auto MemSrc = GetGuestMemReg(Op->Addr, TMP1);
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -193,7 +208,8 @@ DEF_OP(AtomicFetchSub) {
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
-  auto MemSrc = GetReg(Op->Addr);
+  // TMP1 is free in every path below.
+  auto MemSrc = GetGuestMemReg(Op->Addr, TMP1);
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -215,7 +231,8 @@ DEF_OP(AtomicFetchAnd) {
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
-  auto MemSrc = GetReg(Op->Addr);
+  // TMP1 is free in every path below.
+  auto MemSrc = GetGuestMemReg(Op->Addr, TMP1);
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -237,7 +254,8 @@ DEF_OP(AtomicFetchCLR) {
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
-  auto MemSrc = GetReg(Op->Addr);
+  // TMP1 is free in every path below.
+  auto MemSrc = GetGuestMemReg(Op->Addr, TMP1);
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -258,7 +276,8 @@ DEF_OP(AtomicFetchOr) {
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
-  auto MemSrc = GetReg(Op->Addr);
+  // TMP1 is free in every path below.
+  auto MemSrc = GetGuestMemReg(Op->Addr, TMP1);
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -279,7 +298,8 @@ DEF_OP(AtomicFetchXor) {
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
-  auto MemSrc = GetReg(Op->Addr);
+  // TMP1 is free in every path below.
+  auto MemSrc = GetGuestMemReg(Op->Addr, TMP1);
   auto Src = GetReg(Op->Value);
 
   if (CTX->HostFeatures.SupportsAtomics) {
@@ -300,7 +320,8 @@ DEF_OP(AtomicFetchNeg) {
   const auto EmitSize = ConvertSize(IROp);
   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
 
-  auto MemSrc = GetReg(Op->Addr);
+  // TMP1 is free in every path below.
+  auto MemSrc = GetGuestMemReg(Op->Addr, TMP1);
 
   if (CTX->HostFeatures.SupportsAtomics) {
     // Use a CAS loop to avoid needing to emulate unaligned LLSC atomics

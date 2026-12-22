@@ -429,6 +429,15 @@ Arm64Emitter::Arm64Emitter(FEXCore::Context::ContextImpl* ctx, void* EmissionPtr
     GeneralRegisters = x32::RA;
     GeneralRegistersNotPreserved = x32::NotPreserved_Dynamic;
 
+#ifndef ARCHITECTURE_arm64ec
+    HasGuestMemoryBase = EmitterCTX->GetGuestMemoryBase() != 0;
+    if (HasGuestMemoryBase) {
+      // Take the register of the base, which is the last one, away from the register allocator.
+      static_assert(x32::RA.back() == REG_GUEST_BASE && x32::RAPairs < x32::RA.size());
+      GeneralRegisters = GeneralRegisters.first(GeneralRegisters.size() - 1);
+    }
+#endif
+
     StaticFPRegisters = x32::SRAFPR;
     GeneralFPRegisters = x32::RAFPR;
   }
@@ -851,6 +860,11 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
 #endif
 
   ldr(REG_CALLRET_SP, STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, State.callret_sp));
+
+  if (HasGuestMemoryBase) {
+    // Every way into generated code fills the static registers, so this keeps the base valid in all of it.
+    ldr(REG_GUEST_BASE.X(), STATE.R(), offsetof(FEXCore::Core::CpuStateFrame, GuestMemoryBase));
+  }
 
   if (Options.NZCV) {
     // Regardless of what GPRs/FPRs we're filling, we need to fill NZCV since it

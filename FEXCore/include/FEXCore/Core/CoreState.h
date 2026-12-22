@@ -442,11 +442,17 @@ struct CpuStateFrame {
 
   // Pointers that the JIT needs to load to remove relocations
   JITPointers Pointers;
+
+  // The host address of guest address 0, see Context::SetGuestMemoryBase. Generated code loads it from here, so that it
+  // doesn't depend on where the window is. Last, so that no other offset depends on it.
+  uint64_t GuestMemoryBase {};
 };
 static_assert(offsetof(CpuStateFrame, State) == 0, "CPUState must be first member in CpuStateFrame");
 static_assert(offsetof(CpuStateFrame, Pointers) % 8 == 0, "JITPointers need to be aligned to 8 bytes");
 static_assert(offsetof(CpuStateFrame, Pointers) + sizeof(CpuStateFrame::Pointers) <= 32760, "JITPointers maximum pointer needs to be less "
                                                                                             "than architecture maximum 32768");
+
+static_assert(offsetof(CpuStateFrame, GuestMemoryBase) % 8 == 0 && offsetof(CpuStateFrame, GuestMemoryBase) <= 32760, "Out of a load's range");
 
 static_assert(std::is_standard_layout<CpuStateFrame>::value, "This needs to be standard layout");
 static_assert(sizeof(CpuStateFrame::SynchronousFaultData) == 8, "This needs to be 8 bytes");

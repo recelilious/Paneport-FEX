@@ -76,6 +76,11 @@ RegClass IREmitter::WalkFindRegClass(Ref Node) const {
     return Op->Class;
     break;
   }
+  case IROps::OP_LOADMEMHOST: {
+    auto Op = IROp->C<IROp_LoadMemHost>();
+    return Op->Class;
+    break;
+  }
   case IROps::OP_LOADMEMTSO: {
     auto Op = IROp->C<IROp_LoadMemTSO>();
     return Op->Class;
