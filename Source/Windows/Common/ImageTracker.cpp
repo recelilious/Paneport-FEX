@@ -40,8 +40,9 @@ FEXCore::CodeMapFileId ComputeCodeMapId(std::string_view FileName, uint32_t Time
   return XXH3_64bits(Norm.data(), Norm.size()) ^ (static_cast<uint64_t>(SizeOfImage) << 32 | TimeDateStamp);
 }
 
+// Address and EndAddress are guest addresses, and so are the results. The image is at GuestMemoryBase + Address.
 static void LoadImageVolatileMetadata(fextl::set<uint64_t>& VolatileInstructions, FEXCore::IntervalList<uint64_t>& VolatileValidRanges,
-                                      HMODULE Module, ArchImageNtHeaders* Nt, uint64_t Address, uint64_t EndAddress) {
+                                      HMODULE Module, uint64_t GuestMemoryBase, uint64_t Address, uint64_t EndAddress) {
   ULONG Size;
 
   const auto* LoadConfig =
@@ -54,20 +55,22 @@ static void LoadImageVolatileMetadata(fextl::set<uint64_t>& VolatileInstructions
     return;
   }
 
-  const auto* VolatileMetadata = reinterpret_cast<IMAGE_VOLATILE_METADATA*>(LoadConfig->VolatileMetadataPointer);
+  const auto* VolatileMetadata = reinterpret_cast<IMAGE_VOLATILE_METADATA*>(GuestMemoryBase + LoadConfig->VolatileMetadataPointer);
   if (!VolatileMetadata || Address + VolatileMetadata->VolatileAccessTable + VolatileMetadata->VolatileAccessTableSize >= EndAddress ||
       Address + VolatileMetadata->VolatileInfoRangeTable + VolatileMetadata->VolatileInfoRangeTableSize >= EndAddress) {
     return;
   }
 
-  const auto* VolatileAccessTableBegin = reinterpret_cast<IMAGE_VOLATILE_RVA_METADATA*>(Address + VolatileMetadata->VolatileAccessTable);
+  const auto* VolatileAccessTableBegin =
+    reinterpret_cast<IMAGE_VOLATILE_RVA_METADATA*>(GuestMemoryBase + Address + VolatileMetadata->VolatileAccessTable);
   const auto* VolatileAccessTableEnd =
     VolatileAccessTableBegin + (VolatileMetadata->VolatileAccessTableSize / sizeof(IMAGE_VOLATILE_RVA_METADATA));
   for (auto It = VolatileAccessTableBegin; It != VolatileAccessTableEnd; It++) {
     VolatileInstructions.emplace(Address + It->Rva);
   }
 
-  const auto* VolatileInfoRangeTableBegin = reinterpret_cast<IMAGE_VOLATILE_RANGE_METADATA*>(Address + VolatileMetadata->VolatileInfoRangeTable);
+  const auto* VolatileInfoRangeTableBegin =
+    reinterpret_cast<IMAGE_VOLATILE_RANGE_METADATA*>(GuestMemoryBase + Address + VolatileMetadata->VolatileInfoRangeTable);
   const auto* VolatileInfoRangeTableEnd =
     VolatileInfoRangeTableBegin + (VolatileMetadata->VolatileInfoRangeTableSize / sizeof(IMAGE_VOLATILE_RANGE_METADATA));
   for (auto It = VolatileInfoRangeTableBegin; It != VolatileInfoRangeTableEnd; It++) {
@@ -117,17 +120,18 @@ ImageTracker::ImageTracker(FEXCore::Context::Context& CTX, bool IsGeneratingCach
   , ExtendedMetaData {FEX::VolatileMetadata::ParseExtendedVolatileMetadata(ExtendedVolatileMetadataConfig())}
   , IsGeneratingCache {IsGeneratingCache} {}
 
-ImageTracker::MappedImageInfo::MappedImageInfo(std::string_view Path, uint64_t Address, ArchImageNtHeaders* Nt,
+ImageTracker::MappedImageInfo::MappedImageInfo(std::string_view Path, uint64_t GuestAddress, ArchImageNtHeaders* Nt,
                                                fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> Relocations)
   : Info {.FileId = ComputeCodeMapId(BaseName(Path), Nt->FileHeader.TimeDateStamp, Nt->OptionalHeader.SizeOfImage),
           .Filename = ToLower(Path), // Normalize path case as Windows paths are case-insensitive
           .Relocations = std::move(Relocations)}
-  , SectionInfo {.FileInfo = Info, .FileStartVA = Address, .BeginVA = Address, .EndVA = Address + Nt->OptionalHeader.SizeOfImage} {}
+  , SectionInfo {.FileInfo = Info, .FileStartVA = GuestAddress, .BeginVA = GuestAddress, .EndVA = GuestAddress + Nt->OptionalHeader.SizeOfImage} {}
 
 FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view Path, uint64_t Address, bool MainImage) {
   std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
   const fextl::string ModuleName {BaseName(Path)};
   const auto Module = reinterpret_cast<HMODULE>(Address);
+  const uint64_t GuestAddress = Address - CTX.GetGuestMemoryBase();
   auto* Nt = reinterpret_cast<ArchImageNtHeaders*>(RtlImageNtHeader(Module));
   MappedImageInfo* ImageInfo = nullptr;
   {
@@ -139,7 +143,7 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
     }();
     std::unique_lock Lk {ImagesLock};
     auto [It, Inserted] = MappedImages.emplace(std::piecewise_construct, std::forward_as_tuple(Address),
-                                               std::forward_as_tuple(Path, Address, Nt, std::move(Relocations)));
+                                               std::forward_as_tuple(Path, GuestAddress, Nt, std::move(Relocations)));
 
     if (!Inserted) {
       return It->second.SectionInfo;
@@ -182,15 +186,15 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
     }
   }
 
-  uint64_t EndAddress = Address + Nt->OptionalHeader.SizeOfImage;
+  uint64_t EndAddress = GuestAddress + Nt->OptionalHeader.SizeOfImage;
   fextl::set<uint64_t> VolatileInstructions {};
   FEXCore::IntervalList<uint64_t> VolatileValidRanges {};
-  LoadImageVolatileMetadata(VolatileInstructions, VolatileValidRanges, Module, Nt, Address, EndAddress);
+  LoadImageVolatileMetadata(VolatileInstructions, VolatileValidRanges, Module, CTX.GetGuestMemoryBase(), GuestAddress, EndAddress);
   if (auto It = ExtendedMetaData.find(ID); It != ExtendedMetaData.end()) {
-    FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
+    FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, GuestAddress, EndAddress);
   }
   if (auto It = ExtendedMetaData.find(fextl::string {ModuleName}); It != ExtendedMetaData.end()) {
-    FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, Address, EndAddress);
+    FEX::VolatileMetadata::ApplyFEXExtendedVolatileMetadata(It->second, VolatileInstructions, VolatileValidRanges, GuestAddress, EndAddress);
   }
 
   if (!VolatileInstructions.empty() || !VolatileValidRanges.Empty()) {
@@ -203,7 +207,7 @@ FEXCore::ExecutableFileSectionInfo ImageTracker::HandleImageMap(std::string_view
 
 void ImageTracker::HandleImageUnmap(uint64_t Address, uint64_t Size) {
   std::scoped_lock Lock(CTX.GetCodeInvalidationMutex());
-  CTX.RemoveForceTSOInformation(Address, Size);
+  CTX.RemoveForceTSOInformation(Address - CTX.GetGuestMemoryBase(), Size);
 
   std::unique_lock Lk {ImagesLock};
   MappedImages.erase(Address);
@@ -212,7 +216,7 @@ void ImageTracker::HandleImageUnmap(uint64_t Address, uint64_t Size) {
 std::optional<FEXCore::ExecutableFileSectionInfo> ImageTracker::LookupExecutableFileSection(uint64_t Address) {
   std::shared_lock Lk {ImagesLock};
   auto It = MappedImages.upper_bound(Address);
-  if (It == MappedImages.begin() || std::prev(It)->second.SectionInfo.EndVA <= Address) {
+  if (It == MappedImages.begin() || std::prev(It)->second.SectionInfo.EndVA <= Address - CTX.GetGuestMemoryBase()) {
     return {};
   }
   return std::prev(It)->second.SectionInfo;

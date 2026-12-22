@@ -19,6 +19,9 @@ class Context;
 namespace FEX::Windows {
 /**
  * @brief Handles SMC and regular code invalidation
+ *
+ * All addresses here are host addresses: those that the tracker takes, keeps and returns. They differ from guest
+ * addresses only if the context has a guest memory base. The tracker converts them where it calls the context.
  */
 class InvalidationTracker {
 public:

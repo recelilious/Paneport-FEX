@@ -9,6 +9,8 @@
 namespace FEX::Windows {
 /**
  * @brief Emulates memory overcommit of reserved regions with exceptions
+ *
+ * The regions are FEXCore's own memory, so all addresses here are host addresses.
  */
 class OvercommitTracker {
 private:

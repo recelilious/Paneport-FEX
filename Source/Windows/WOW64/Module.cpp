@@ -8,6 +8,21 @@ $end_info$
 
 // Thanks to André Zwing, whose ideas from https://github.com/AndreRH/hangover this code is based upon
 
+// Guest and host addresses
+//
+// macOS and iOS keep the low 4 GB of every process unmapped, so there Wine gives each 32-bit process a 4 GB aligned
+// window of host memory. Guest address A is host address Base + A. The 64-bit and the 32-bit TEB are in the window, so
+// Base is the upper half of the address of the TEB. Elsewhere the TEB is below 4 GB, Base is 0, and both addresses are
+// the same.
+//
+// - FEXCore, and so everything in CPUState and WOW64_CONTEXT, has guest addresses. FEXCore adds Base itself when it
+//   accesses guest memory, see Context::SetGuestMemoryBase.
+// - Wine has host addresses: the arguments of the BTCpu* functions, the results of BTCpuGetBopCode and
+//   __wine_get_unix_opcode, the argument pointers of system and unix calls, and the addresses of faults.
+// - The trackers in Windows/Common take and return host addresses.
+//
+// GuestToHost and HostToGuest convert where the two meet, in this file.
+
 #include <FEXCore/fextl/fmt.h>
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/Core/SignalDelegator.h>
@@ -163,10 +178,30 @@ FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Th
   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
 }
 
+uint64_t GuestToHost(uint64_t GuestAddress) {
+  return CTX->GetGuestMemoryBase() + GuestAddress;
+}
+
+uint64_t HostToGuest(uint64_t HostAddress) {
+  // The base is 4 GB aligned.
+  return CTX->GetGuestMemoryBase() ? static_cast<uint32_t>(HostAddress) : HostAddress;
+}
+
+// The result is a host address.
 uint64_t GetWowTEB(void* TEB) {
   static constexpr size_t WowTEBOffsetMemberOffset {0x180c};
   return static_cast<uint64_t>(
     *reinterpret_cast<LONG*>(reinterpret_cast<uintptr_t>(TEB) + WowTEBOffsetMemberOffset) + reinterpret_cast<uint64_t>(TEB));
+}
+
+uint64_t FindGuestMemoryBase() {
+  constexpr uint64_t BaseMask = ~0xFFFF'FFFFULL;
+  const uint64_t Base = reinterpret_cast<uint64_t>(NtCurrentTeb()) & BaseMask;
+  if (Base && (GetWowTEB(NtCurrentTeb()) & BaseMask) != Base) {
+    ERROR_AND_DIE_FMT("The 32-bit TEB isn't in the 4 GB window of the 64-bit TEB: {:X} {:X}", GetWowTEB(NtCurrentTeb()),
+                      reinterpret_cast<uint64_t>(NtCurrentTeb()));
+  }
+  return Base;
 }
 
 bool IsDispatcherAddress(uint64_t Address) {
@@ -223,7 +258,7 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
 
   // The TEB is the only populated GDT entry by default
   auto GDT = State.GetSegmentFromIndex(State, (Context->SegFs & 0xffff));
-  uint64_t WowTEB = GetWowTEB(NtCurrentTeb());
+  uint64_t WowTEB = HostToGuest(GetWowTEB(NtCurrentTeb()));
   State.SetGDTBase(GDT, WowTEB);
   State.SetGDTLimit(GDT, 0xF'FFFFU);
   State.fs_cached = WowTEB;
@@ -423,26 +458,29 @@ public:
   WowSyscallHandler() = default;
 
   static void HandleSyscallImpl(FEXCore::Core::CpuStateFrame* Frame) {
-    const uint64_t ReturnRIP = *(uint32_t*)(Frame->State.gregs[FEXCore::X86State::REG_RSP]); // Return address from the stack
-    uint64_t ReturnRSP = Frame->State.gregs[FEXCore::X86State::REG_RSP] + 4;                 // Stack pointer after popping return address
+    const uint64_t ReturnRIP =
+      *reinterpret_cast<uint32_t*>(GuestToHost(Frame->State.gregs[FEXCore::X86State::REG_RSP])); // Return address from the stack
+    uint64_t ReturnRSP = Frame->State.gregs[FEXCore::X86State::REG_RSP] + 4; // Stack pointer after popping return address
     uint64_t ReturnRAX = 0;
 
-    if (Frame->State.rip == (uint64_t)BridgeInstrs::UnixCall) {
+    if (Frame->State.rip == HostToGuest(reinterpret_cast<uint64_t>(BridgeInstrs::UnixCall))) {
       struct StackLayout {
         unixlib_handle_t Handle;
         UINT32 ID;
         ULONG32 Args;
-      }* StackArgs = reinterpret_cast<StackLayout*>(ReturnRSP);
+      }* StackArgs = reinterpret_cast<StackLayout*>(GuestToHost(ReturnRSP));
 
       Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP + sizeof(StackLayout);
       Frame->State.rip = ReturnRIP;
 
       Context::FlushThreadStateContext();
       Context::UnlockJITContext();
-      ReturnRAX = static_cast<uint64_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, ULongToPtr(StackArgs->Args)));
+      // The callee gets a host pointer, but pointers in the structure are guest addresses. NULL stays NULL.
+      void* Args = StackArgs->Args ? reinterpret_cast<void*>(GuestToHost(StackArgs->Args)) : nullptr;
+      ReturnRAX = static_cast<uint64_t>(WineUnixCall(StackArgs->Handle, StackArgs->ID, Args));
       Context::LockJITContext();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
-    } else if (Frame->State.rip == (uint64_t)BridgeInstrs::Syscall) {
+    } else if (Frame->State.rip == HostToGuest(reinterpret_cast<uint64_t>(BridgeInstrs::Syscall))) {
       const uint64_t EntryRAX = Frame->State.gregs[FEXCore::X86State::REG_RAX];
 
       Frame->State.gregs[FEXCore::X86State::REG_RSP] = ReturnRSP;
@@ -451,7 +489,7 @@ public:
       Context::FlushThreadStateContext();
       Context::UnlockJITContext();
       Wow64ProcessPendingCrossProcessItems();
-      ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(ReturnRSP + 4)));
+      ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(GuestToHost(ReturnRSP + 4))));
       Context::LockJITContext();
       Frame->State.gregs[FEXCore::X86State::REG_RAX] = ReturnRAX;
     }
@@ -467,17 +505,18 @@ public:
   }
 
   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
-    return ImageTracker->LookupExecutableFileSection(Address);
+    return ImageTracker->LookupExecutableFileSection(GuestToHost(Address));
   }
 
   void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
-    InvalidationTracker->ReprotectRWXIntervals(Start, Length);
+    InvalidationTracker->ReprotectRWXIntervals(GuestToHost(Start), Length);
   }
 
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
-    InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
+    InvalidationTracker->InvalidateAlignedInterval(GuestToHost(Start), Length, false);
   }
 
+  // These ranges are FEXCore's own memory, so they are host addresses already.
   void MarkOvercommitRange(uint64_t Start, uint64_t Length) override {
     OvercommitTracker->MarkRange(Start, Length);
   }
@@ -487,7 +526,12 @@ public:
   }
 
   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) override {
-    return InvalidationTracker->QueryExecutableRange(Address);
+    auto Range = InvalidationTracker->QueryExecutableRange(GuestToHost(Address));
+    if (Range.Size) {
+      // The memory around the window is inaccessible, so the range is all in it.
+      Range.Base = HostToGuest(Range.Base);
+    }
+    return Range;
   }
 
   void PreCompile() override {
@@ -531,6 +575,7 @@ void BTCpuProcessInit() {
 
   CTX->SetSignalDelegator(SignalDelegator.get());
   CTX->SetSyscallHandler(SyscallHandler.get());
+  CTX->SetGuestMemoryBase(FindGuestMemoryBase());
   CTX->InitCore();
   Context::HandlerConfig.emplace(*CTX);
   InvalidationTracker.emplace(*CTX, Threads);
@@ -544,10 +589,14 @@ void BTCpuProcessInit() {
 
   CPUFeatures.emplace(*CTX);
 
-  // Allocate the syscall/unixcall trampolines in the lower 2GB of the address space
+  // Allocate the syscall/unixcall trampolines in the lower 2GB of the guest's address space. The guest jumps to them, so
+  // with a guest memory base they have to be in the window.
   SIZE_T Size = 4;
   void* Addr = nullptr;
   NtAllocateVirtualMemory(NtCurrentProcess(), &Addr, (1U << 31) - 1, &Size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+  if (GuestToHost(HostToGuest(reinterpret_cast<uint64_t>(Addr))) != reinterpret_cast<uint64_t>(Addr) || !Addr) {
+    ERROR_AND_DIE_FMT("Couldn't allocate the syscall trampolines in the guest's address space: {}", Addr);
+  }
   InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Addr), Size, PAGE_EXECUTE);
   *reinterpret_cast<uint32_t*>(Addr) = 0x2ecd2ecd;
   BridgeInstrs::Syscall = Addr;
@@ -752,7 +801,7 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
       if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress)) {
         if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
-            CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+            CTX->IsAddressInCurrentBlock(Thread, HostToGuest(FaultAddress) & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
           Context::ReconstructThreadState(Context);
           LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
                             Thread->CurrentFrame->State.rip, FaultAddress);
@@ -793,6 +842,10 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
   BOOL FirstChance = TRUE;
   EXCEPTION_RECORD GuestException =
     FEX::Windows::HandleGuestException(Fault, *Exception, WowContext->Eip, WowContext->Eax, WowContext->Ecx, FirstChance);
+  if (GuestException.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && GuestException.NumberParameters >= 2) {
+    // The guest expects its own address, as in the context.
+    GuestException.ExceptionInformation[1] = HostToGuest(GuestException.ExceptionInformation[1]);
+  }
   if (GuestException.ExceptionCode == EXCEPTION_SINGLE_STEP) {
     WowContext->EFlags &= ~(1 << FEXCore::X86State::RFLAG_TF_RAW_LOC);
   }
