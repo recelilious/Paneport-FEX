@@ -81,6 +81,7 @@ namespace DiskCache {
     uint32_t SmallRelocCount;
     uint32_t ThunkRelocCount;
     XXH128_hash_t GuestHash;
+    uint64_t Checksum; // of the blob without the guest code, see ChecksumBlob
   };
 
   // packed struct for types 0, 2 and 3. type 1 is bigger and separate below
@@ -249,7 +250,7 @@ namespace DiskCache {
   // The current version of the diskcache.
   // This must be changed any time codegen changes occur!
   // Be aware of the impact of changing this frequently!
-  static constexpr uint16_t FormatVersion = 31;
+  static constexpr uint16_t FormatVersion = 32;
 
   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
 

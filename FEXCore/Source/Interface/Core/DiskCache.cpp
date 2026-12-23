@@ -54,6 +54,22 @@ namespace DiskCache {
     uint32_t GuestExtentsCount;
   };
 
+  // Covers all that a lookup uses without a check of its own: the header, the host code, the entry points and the relocations. The guest
+  // code at the blob's end is compared with the live code by its hash. The seed ties the blob to its key, so that a damaged index can't
+  // lead to a sound blob that was compiled for something else.
+  static uint64_t ChecksumBlob(std::span<const uint8_t> BlobWithoutGuestCode, uint64_t LookupKey) {
+    BlobFixedHeader Header;
+    memcpy(&Header, BlobWithoutGuestCode.data(), sizeof(Header));
+    Header.Checksum = 0;
+    const auto Rest = BlobWithoutGuestCode.subspan(sizeof(Header));
+
+    XXH3_state_t HashState;
+    XXH3_64bits_reset_withSeed(&HashState, LookupKey);
+    XXH3_64bits_update(&HashState, &Header, sizeof(Header));
+    XXH3_64bits_update(&HashState, Rest.data(), Rest.size());
+    return XXH3_64bits_digest(&HashState);
+  }
+
   static FileMapperFunc FileMapper = nullptr;
 
   bool FOZFile::Open(const fextl::string& FOZFileName, bool ReadOnly) {
@@ -793,6 +809,10 @@ namespace DiskCache {
     }
     BlobFixedHeader Header;
     memcpy(&Header, HitData.Blob.data() + BlobOffset, sizeof(Header));
+    // A damaged file must lead to a new translation, not to host code that nobody wrote.
+    if (Header.Checksum != ChecksumBlob({HitData.Blob.data() + BlobOffset, EntrySizeWithoutGuestCode}, LookupKey)) {
+      return std::nullopt;
+    }
     BlobOffset += sizeof(Header);
 
     uint32_t SizeNeeded = sizeof(Header) + Header.HostSize + Header.EntryPointCount * (sizeof(uint64_t) + sizeof(uint32_t));
@@ -1175,11 +1195,14 @@ namespace DiskCache {
       }
       Header.GuestHash = XXH3_128bits_digest(&HashState);
     }
-    memcpy(BlobData + HeaderOffset, &Header, sizeof(Header));
 
     auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
     uint64_t LookupKey =
       MakeLookupKey(Thread, GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed));
+
+    memcpy(BlobData + HeaderOffset, &Header, sizeof(Header));
+    Header.Checksum = ChecksumBlob({BlobData, GuestCodeOffset}, LookupKey);
+    memcpy(BlobData + HeaderOffset, &Header, sizeof(Header));
 
     // blob done, publish to index as in-memory for now, flush to disk below
     auto BlobRef = fextl::make_shared<fextl::vector<uint8_t>>(std::move(Blob));
