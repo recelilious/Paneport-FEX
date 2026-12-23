@@ -627,6 +627,10 @@ public:
     InvalidationTracker->ReprotectRWXIntervals(Start, Length);
   }
 
+  bool HasUnhandledCodeWrites() override {
+    return InvalidationTracker->HasLostCodeWatches();
+  }
+
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
     // Code that fails its validation comes here straight from the JIT. The invalidation frees memory, and the notification of
     // that would lock both mutexes again.

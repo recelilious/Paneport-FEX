@@ -68,6 +68,13 @@ public:
     __atomic_store_n(&HandlingLostCodeWatches, 0, __ATOMIC_RELEASE);
   }
 
+  // Whether HandleLostCodeWatches has something to do, or is at it.
+  bool HasLostCodeWatches() const {
+    // As above, the order matters.
+    return LostCodeWatchCount &&
+           (__atomic_load_n(LostCodeWatchCount, __ATOMIC_ACQUIRE) || __atomic_load_n(&HandlingLostCodeWatches, __ATOMIC_ACQUIRE));
+  }
+
   // Points to a value that isn't 0 while there is something for HandleLostCodeWatches to do, or null if there never is.
   const LONG* GetLostCodeWatchCount() const {
     return LostCodeWatchCount;

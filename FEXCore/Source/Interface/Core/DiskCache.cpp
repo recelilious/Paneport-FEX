@@ -1242,6 +1242,13 @@ namespace DiskCache {
       Header.GuestHash = XXH3_128bits_digest(&HashState);
     }
 
+    // A thread that writes to tracked code faults, and waits for the lock that this one holds. A system call doesn't wait, so what was hashed
+    // may be newer than what was compiled, and the old block would then be found for the new code.
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (CTX->SyscallHandler->HasUnhandledCodeWrites()) {
+      return false;
+    }
+
     auto RangeInfo = CTX->SyscallHandler->QueryGuestExecutableRange(Thread, GuestRIP);
     uint64_t LookupKey =
       MakeLookupKey(Thread, GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed));

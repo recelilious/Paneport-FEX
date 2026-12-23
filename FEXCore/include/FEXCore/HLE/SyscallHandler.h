@@ -33,6 +33,11 @@ public:
   virtual void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) = 0;
 
   virtual void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}
+  // Whether guest code was written without a fault, by a system call, and isn't invalidated yet. A caller that holds the code invalidation
+  // mutex sees every such write since it took the mutex.
+  virtual bool HasUnhandledCodeWrites() {
+    return false;
+  }
   virtual void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}
   virtual void MarkOvercommitRange(uint64_t Start, uint64_t Length) {}
   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}

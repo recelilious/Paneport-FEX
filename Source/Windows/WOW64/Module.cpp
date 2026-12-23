@@ -477,6 +477,10 @@ public:
     InvalidationTracker->ReprotectRWXIntervals(Start, Length);
   }
 
+  bool HasUnhandledCodeWrites() override {
+    return InvalidationTracker->HasLostCodeWatches();
+  }
+
   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override {
     std::scoped_lock Lock(ThreadCreationMutex);
     InvalidationTracker->InvalidateAlignedInterval(Start, Length, false);
