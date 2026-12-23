@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include <iterator>
+#include <fmt/format.h>
 #include <windef.h>
+#include <libloaderapi.h>
+#include <processthreadsapi.h>
 #include <winternl.h>
 #include <wine/debug.h>
 #include <rpmalloc/rpmalloc.h>
+#include <FEXCore/Utils/CompilerDefs.h>
 #include "CRT.h"
 
 extern "C" {
@@ -36,10 +40,34 @@ void RunFuncArray(TFuncIt Begin, TFuncIt End, TArgs... Args) {
     }
   }
 }
+
+// Paneport: rpmalloc's own function reserves the alignment besides the size, which doubles what each heap takes, and
+// returns null when there is no room, at which FEX faults somewhere else. The logger formats its messages in memory of
+// this allocator, so this one is made on the stack.
+void* MapForAllocator(size_t Size, size_t Alignment, size_t* Offset, size_t* MappedSize) {
+  void* const Ptr = FEX::Windows::ReserveAligned(Size, Alignment);
+  if (!Ptr) {
+    char Message[160] {};
+    fmt::format_to_n(Message, sizeof(Message) - 1, "A Couldn't reserve {} bytes of addresses for FEX's allocator on thread {:X}\n", Size,
+                     GetCurrentThreadId());
+    using DbgOutput = int(__cdecl*)(const char*);
+    if (const auto Output = reinterpret_cast<DbgOutput>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"))) {
+      Output(Message);
+    }
+    FEX_TRAP_EXECUTION;
+  }
+  *Offset = 0;
+  *MappedSize = Size;
+  return Ptr;
+}
 } // namespace
+
+// rpmalloc calls it for each span and each heap. Its header doesn't declare it.
+extern "C" void* (*rp_mmap_hook)(size_t Size, size_t Alignment, size_t* Offset, size_t* MappedSize);
 
 namespace FEX::Windows {
 void InitCRTProcess() {
+  rp_mmap_hook = MapForAllocator;
   rpmalloc_initialize(nullptr);
 
   auto GNUCtorBegin = &__CTOR_LIST__[1];
