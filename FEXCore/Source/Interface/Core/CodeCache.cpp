@@ -296,6 +296,12 @@ template<typename T>
 concept OrderedContainer = requires { typename T::key_compare; };
 
 bool CodeCache::SaveData(Core::InternalThreadState& Thread, int fd, const ExecutableFileSectionInfo& SourceBinary, uint64_t SerializedBaseAddress) {
+  if (CTX.GetGuestMemoryBase()) {
+    // The file format can't tell code that adds a guest memory base to its addresses from code that doesn't.
+    LogMan::Msg::EFmt("Code caches don't support a guest memory base");
+    return false;
+  }
+
   auto CodeBuffer = CTX.GetLatest();
   auto& LookupCache = *Thread.LookupCache->Shared;
   auto Relocations = Thread.CPUBackend->TakeRelocations(SourceBinary.FileStartVA);
@@ -533,9 +539,9 @@ ApplyRIPMoveRelocation(ContextImpl& CTX, uint64_t GuestRIP, uint8_t RegisterInde
   Emitter.LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(RegisterIndex), Pointer, CPU::Arm64Emitter::PadType::DOPAD);
 }
 
-static inline int64_t ReadLiveGuestData(uint64_t SiteAddress, uint8_t ValueSize) {
+static inline int64_t ReadLiveGuestData(ContextImpl& CTX, uint64_t SiteAddress, uint8_t ValueSize) {
   uint64_t Raw = 0;
-  memcpy(&Raw, reinterpret_cast<const void*>(SiteAddress), ValueSize);
+  memcpy(&Raw, CTX.GuestToHost<const void>(SiteAddress), ValueSize);
   // manual sign-extension from guest live bytes
   if (ValueSize == 1) {
     return (int8_t)Raw;
@@ -548,9 +554,9 @@ static inline int64_t ReadLiveGuestData(uint64_t SiteAddress, uint8_t ValueSize)
   }
 }
 
-static inline void ApplyPatchableDataRelocation(uint64_t SiteAddress, uint8_t ValueSize, bool SignExtend, uint8_t RegisterIndex,
-                                                CPU::Arm64Emitter& Emitter) {
-  uint64_t Value = ReadLiveGuestData(SiteAddress, ValueSize);
+static inline void ApplyPatchableDataRelocation(ContextImpl& CTX, uint64_t SiteAddress, uint8_t ValueSize, bool SignExtend,
+                                                uint8_t RegisterIndex, CPU::Arm64Emitter& Emitter) {
+  uint64_t Value = ReadLiveGuestData(CTX, SiteAddress, ValueSize);
   if (!SignExtend && ValueSize < sizeof(Value)) {
     // The decoder extends the immediate of an instruction like `mov eax, imm32` with zeros.
     Value &= (1ULL << (ValueSize * 8)) - 1;
@@ -560,7 +566,7 @@ static inline void ApplyPatchableDataRelocation(uint64_t SiteAddress, uint8_t Va
 
 // The target of a branch or of a RIP-relative access. A 32-bit guest's addresses wrap at 4GB.
 static inline uint64_t ReadLiveGuestTarget(ContextImpl& CTX, uint64_t SiteAddress, uint8_t ValueSize) {
-  const uint64_t Target = SiteAddress + ValueSize + ReadLiveGuestData(SiteAddress, ValueSize);
+  const uint64_t Target = SiteAddress + ValueSize + ReadLiveGuestData(CTX, SiteAddress, ValueSize);
   return CTX.Config.Is64BitMode() ? Target : static_cast<uint32_t>(Target);
 }
 
@@ -574,8 +580,9 @@ static inline void ApplyPatchableRIPMoveRelocation(ContextImpl& CTX, uint64_t Si
                        CPU::Arm64Emitter::PadType::DOPAD);
 }
 
-static inline void ApplyPatchableCRCMoveRelocation(uint64_t SiteAddress, uint8_t ValueSize, uint8_t RegisterIndex, CPU::Arm64Emitter& Emitter) {
-  const uint64_t Target = FEXCore::Utils::crc32(reinterpret_cast<const uint8_t*>(SiteAddress), ValueSize);
+static inline void ApplyPatchableCRCMoveRelocation(ContextImpl& CTX, uint64_t SiteAddress, uint8_t ValueSize, uint8_t RegisterIndex,
+                                                   CPU::Arm64Emitter& Emitter) {
+  const uint64_t Target = FEXCore::Utils::crc32(CTX.GuestToHost<const uint8_t>(SiteAddress), ValueSize);
   Emitter.LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(RegisterIndex), Target, CPU::Arm64Emitter::PadType::DOPAD);
 }
 
@@ -600,7 +607,7 @@ bool CodeCache::ApplyPackedCodeRelocations(uint64_t GuestEntry, std::span<std::b
       break;
     }
     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_DATA_MOVE: {
-      ApplyPatchableDataRelocation(GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
+      ApplyPatchableDataRelocation(CTX, GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
                                    Reloc.PatchableData.SignExtend, Reloc.PatchableData.RegisterIndex, Emitter);
       break;
     }
@@ -614,7 +621,7 @@ bool CodeCache::ApplyPackedCodeRelocations(uint64_t GuestEntry, std::span<std::b
       break;
     }
     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_CRC_MOVE: {
-      ApplyPatchableCRCMoveRelocation(GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
+      ApplyPatchableCRCMoveRelocation(CTX, GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
                                       Reloc.PatchableData.RegisterIndex, Emitter);
       break;
     }
@@ -669,6 +676,11 @@ bool CodeCache::ApplyCodeRelocations(uint64_t GuestEntry, std::span<std::byte> C
 fextl::unique_ptr<MappedCodeCacheFile>
 CodeCache::LoadCache(std::span<std::byte> CacheFile, const ExecutableFileInfo& FileInfo, uint64_t FileStartVA) {
   if (!EnableCodeCaching) {
+    return nullptr;
+  }
+
+  if (CTX.GetGuestMemoryBase()) {
+    // The file was written without a base, see SaveData.
     return nullptr;
   }
 

@@ -235,7 +235,7 @@ struct DecodedInst {
   const X86InstInfo* TableInfo;
 
   uint32_t Flags;
-  uint32_t GuestCRC; // Of the bytes that were decoded, 0 for an instruction that is invalid or longer than any of x86
+  uint32_t GuestCRC; // Of the first GuestCRCSize bytes, as they were decoded
   uint16_t OP;
   uint8_t OPRaw;
 
@@ -243,6 +243,9 @@ struct DecodedInst {
   uint8_t SIB;
   uint8_t InstSize;
   int8_t REXIndex;
+  // InstSize, but 0 for an instruction that is longer than any of x86. An instruction that couldn't be decoded has an InstSize of 0, and
+  // here the number of bytes that could be read, which is 0 if its first byte isn't executable.
+  uint8_t GuestCRCSize;
 };
 
 union ModRMDecoded {

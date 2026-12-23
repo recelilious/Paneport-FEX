@@ -210,6 +210,28 @@ public:
    * @param Address Where the page is, or 0.
    */
   FEX_DEFAULT_VISIBILITY virtual void SetSharedUserDataAddress(uint64_t Address) = 0;
+
+  /**
+   * @brief Places the address space of a 32-bit guest in a window of host memory.
+   *
+   * macOS and iOS keep the low 4 GB of every process unmapped, so guest memory can't be at the guest's own addresses
+   * there. With a base, guest address A is host address Base + A. Everything in FEXCore and in the guest's registers
+   * stays a zero-extended 32-bit guest address, and so do the addresses that FEXCore passes to the SyscallHandler and
+   * takes from the frontend. The base is added only where memory is accessed: by generated code, which keeps it in a
+   * register that it loads from CpuStateFrame::GuestMemoryBase, and by the code that reads the guest's instructions.
+   *
+   * Because the base is 4 GB aligned, the low 32 bits of a host address in the window are the guest address.
+   *
+   * Generated code folds offsets of less than 16 KB into its accesses without wrapping them at 4 GB, as it does without
+   * a base. The frontend has to keep at least 64 KB below and above the window inaccessible.
+   *
+   * 0, the default, leaves generated code as it is without this function. A frontend sets it before InitCore, and only
+   * in 32-bit mode.
+   *
+   * @param Base The host address of guest address 0. Must be 4 GB aligned.
+   */
+  FEX_DEFAULT_VISIBILITY virtual void SetGuestMemoryBase(uint64_t Base) = 0;
+  FEX_DEFAULT_VISIBILITY virtual uint64_t GetGuestMemoryBase() const = 0;
 private:
 };
 } // namespace FEXCore::Context

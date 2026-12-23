@@ -609,6 +609,14 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
   // Guard the LookupCache lock with the code invalidation mutex, to avoid issues with forking
   auto lk_inval = GuardSignalDeferringSection<std::shared_lock>(static_cast<Context::ContextImpl*>(Thread->CTX)->CodeInvalidationMutex, Thread);
 
+  // The mutex wasn't held since the target was looked up or compiled, so another thread may have invalidated it. The lookup cache no longer
+  // knows the block then, so no later invalidation would sever a link to it. Let the dispatcher find the current code instead.
+  // This takes the lock of the lookup cache itself, so it has to come before the write lock.
+  if (Thread->LookupCache->FindBlock(Thread, GuestRip) != HostCode) {
+    Frame->State.rip = GuestRip;
+    return Frame->Pointers.DispatcherLoopTop;
+  }
+
   // Lock here is necessary to prevent simultaneous linking and delinking
   auto lk = Thread->LookupCache->AcquireWriteLock();
 

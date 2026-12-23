@@ -126,6 +126,13 @@ private:
     InstructionSize += Size;
   }
 
+  // Counts bytes that were put into `Instruction` at `InstructionSize`. Those behind a gap, which a failed read leaves, don't count.
+  void AddReadBytes(uint8_t Size) {
+    if (ReadSize == InstructionSize) {
+      ReadSize += Size;
+    }
+  }
+
   DecodedBlockStatus NormalOp(const FEXCore::X86Tables::X86InstInfo* Info, uint16_t Op, DecodedHeader Options = {});
   DecodedBlockStatus NormalOpHeader(const FEXCore::X86Tables::X86InstInfo* Info, uint16_t Op);
 
@@ -183,6 +190,8 @@ private:
 
   static constexpr size_t MAX_INST_SIZE = 15;
   uint8_t InstructionSize {};
+  // How many bytes from the start of `Instruction` came from guest memory. Fewer than `InstructionSize` if a read failed.
+  uint8_t ReadSize {};
   // Contains the full decoded instruction, unless it is a `Thunk` instruction.
   std::array<uint8_t, MAX_INST_SIZE> Instruction;
   uint8_t LastEscapePrefix {};

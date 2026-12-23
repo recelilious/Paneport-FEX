@@ -337,6 +337,54 @@ private:
   ARMEmitter::SVEMemOperand GenerateSVEMemOperand(IR::OpSize AccessSize, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset,
                                                   IR::MemOffsetType OffsetType, uint8_t OffsetScale);
 
+  /**
+   * @name Addresses of guest memory
+   *
+   * Every operation that accesses guest memory gets its address from one of these and not from GetReg: address registers
+   * hold guest addresses, and with a guest memory base (Context::SetGuestMemoryBase) the memory is somewhere else.
+   * Without a base these emit nothing and return what GetReg and GenerateMemOperand do.
+   *
+   * With a base the result may be in Tmp, which the operation then can't use for anything else until its last access.
+   * Offsets are added to the host address, so they don't wrap at 4 GB (see SetGuestMemoryBase).
+   *
+   * @{ */
+  [[nodiscard]]
+  ARMEmitter::Register GetGuestMemReg(ARMEmitter::Register GuestAddr, ARMEmitter::Register Tmp) {
+    if (!HasGuestMemoryBase) {
+      return GuestAddr;
+    }
+
+    add(ARMEmitter::Size::i64Bit, Tmp, REG_GUEST_BASE, GuestAddr, ARMEmitter::ExtendedType::UXTW, 0);
+    return Tmp;
+  }
+
+  [[nodiscard]]
+  ARMEmitter::Register GetGuestMemReg(IR::OrderedNodeWrapper GuestAddr, ARMEmitter::Register Tmp) {
+    return GetGuestMemReg(GetReg(GuestAddr), Tmp);
+  }
+
+  [[nodiscard]]
+  ARMEmitter::ExtendedMemOperand GenerateGuestMemOperand(IR::OpSize AccessSize, IR::OrderedNodeWrapper GuestAddr, ARMEmitter::Register Tmp,
+                                                         IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType, uint8_t OffsetScale) {
+    if (HasGuestMemoryBase && Offset.IsInvalid()) {
+      // The access itself can add the base.
+      return ARMEmitter::ExtendedMemOperand(REG_GUEST_BASE.X(), GetReg(GuestAddr).X(), ARMEmitter::ExtendedType::UXTW, 0);
+    }
+
+    return GenerateMemOperand(AccessSize, GetGuestMemReg(GuestAddr, Tmp), Offset, OffsetType, OffsetScale);
+  }
+
+  // The size of the arithmetic on guest addresses that an operation does itself. With a base they have to wrap at 4 GB.
+  [[nodiscard]]
+  ARMEmitter::Size GuestAddrSize() const {
+    return HasGuestMemoryBase ? ARMEmitter::Size::i32Bit : ARMEmitter::Size::i64Bit;
+  }
+  /**  @} */
+
+  // The accesses of LoadMem and StoreMem up to 128 bits, for guest memory and for FEX's own.
+  void EmitLoadMem(const IR::IROp_Header* IROp, IR::Ref Node, IR::RegClass Class, ARMEmitter::ExtendedMemOperand MemSrc);
+  void EmitStoreMem(const IR::IROp_Header* IROp, IR::OrderedNodeWrapper Value, IR::RegClass Class, ARMEmitter::ExtendedMemOperand MemSrc);
+
   [[nodiscard]]
   bool IsInlineConstant(const IR::OrderedNodeWrapper& Node, uint64_t* Value = nullptr) const;
   [[nodiscard]]

@@ -35,6 +35,10 @@ FEXCore::CodeMapFileId ComputeCodeMapId(std::string_view FileName, uint32_t Time
 
 /**
  * @brief Tracks mapped PE code images and handles their volatile metadata
+ *
+ * The addresses that the tracker takes and keeps are host addresses. They differ from guest addresses only if the
+ * context has a guest memory base. What it gives to FEXCore has guest addresses, as all of FEXCore does:
+ * ExecutableFileSectionInfo and the volatile metadata.
  */
 class ImageTracker : public FEXCore::CodeMapOpener {
 public:
@@ -51,7 +55,7 @@ private:
     FEXCore::ExecutableFileInfo Info;
     FEXCore::ExecutableFileSectionInfo SectionInfo;
 
-    MappedImageInfo(std::string_view Path, uint64_t Address, ArchImageNtHeaders* Nt,
+    MappedImageInfo(std::string_view Path, uint64_t GuestAddress, ArchImageNtHeaders* Nt,
                     fextl::robin_map<uint32_t, FEXCore::GuestRelocationType> Relocations);
   };
 

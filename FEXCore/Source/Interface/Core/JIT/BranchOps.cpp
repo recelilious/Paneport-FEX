@@ -291,6 +291,9 @@ DEF_OP(Syscall) {
 }
 
 DEF_OP(Thunk) {
+  // Thunks take their arguments, and the pointers in them, as host addresses.
+  LOGMAN_THROW_A_FMT(!HasGuestMemoryBase, "Thunks don't support a guest memory base");
+
   auto Op = IROp->C<IR::IROp_Thunk>();
   // Arguments are passed as follows:
   // X0: CTX
@@ -322,7 +325,8 @@ DEF_OP(Thunk) {
 
 DEF_OP(ValidateCode) {
   auto Op = IROp->C<IR::IROp_ValidateCode>();
-  auto Base = GetReg(Op->Address).X();
+  LOGMAN_THROW_A_FMT(Op->CodeLength != 0, "Without any bytes to check, the result would be that of an unset register");
+  auto Base = GetReg(Op->Address);
   int len = Op->CodeLength;
 
   const auto Dst = GetReg(Node);
@@ -332,7 +336,11 @@ DEF_OP(ValidateCode) {
   auto WorkingReg = ARMEmitter::XReg::zr;
   auto BaseReg = TMP2;
   auto TmpDataReg = TMP3;
-  mov(ARMEmitter::Size::i64Bit, BaseReg, Base);
+  if (HasGuestMemoryBase) {
+    (void)GetGuestMemReg(Base, BaseReg);
+  } else {
+    mov(ARMEmitter::Size::i64Bit, BaseReg, Base);
+  }
 
   while (len >= 8) {
     ldr<ARMEmitter::IndexType::POST>(TmpDataReg, BaseReg, 8);

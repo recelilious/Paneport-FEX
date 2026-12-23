@@ -373,7 +373,12 @@ void InvalidationTracker::DetectMonoBackpatcherBlock(FEXCore::Core::InternalThre
   }
 
   uint64_t RIP = CTX.RestoreRIPFromHostPC(Thread, HostPc);
-  if (!RIP || RIP < MonoBase || RIP >= MonoEnd) {
+  if (!RIP) {
+    return;
+  }
+
+  RIP += CTX.GetGuestMemoryBase();
+  if (RIP < MonoBase || RIP >= MonoEnd) {
     return;
   }
 
@@ -389,7 +394,7 @@ void InvalidationTracker::DetectMonoBackpatcherBlock(FEXCore::Core::InternalThre
     std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
     CTX.MarkMonoBackpatcherBlock(BlockEntry);
   }
-  InvalidateAlignedInterval(BlockEntry, FEXCore::Utils::FEX_PAGE_SIZE, false);
+  InvalidateAlignedInterval(CTX.GetGuestMemoryBase() + BlockEntry, FEXCore::Utils::FEX_PAGE_SIZE, false);
 }
 
 void InvalidationTracker::DisableSMCDetection() {
@@ -460,6 +465,17 @@ void InvalidationTracker::InvalidateIntervalInternal(uint64_t Address, uint64_t 
 
 void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size) {
   // NOTE: This assumes CodeInvalidationMutex is locked by the caller
+  if (const uint64_t GuestBase = CTX.GetGuestMemoryBase(); GuestBase) {
+    // Convert the part of the range that is in the guest's 4 GB window. There is no guest code anywhere else.
+    const uint64_t End = std::min(Address + std::min(Size, ~Address), GuestBase + (1ULL << 32));
+    Address = std::max(Address, GuestBase);
+    if (Address >= End) {
+      return;
+    }
+    Size = End - Address;
+    Address -= GuestBase;
+  }
+
   CTX.InvalidateCodeBuffersCodeRange(Address, Size);
   for (auto Thread : Threads) {
     CTX.InvalidateThreadCachedCodeRange(Thread.second, Address, Size);

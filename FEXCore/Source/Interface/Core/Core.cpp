@@ -382,6 +382,16 @@ bool ContextImpl::InitCore() {
   return true;
 }
 
+void ContextImpl::SetGuestMemoryBase(uint64_t Base) {
+  LOGMAN_THROW_A_FMT(!Dispatcher, "The guest memory base must be set before InitCore");
+
+  if (Base && (Config.Is64BitMode() || (Base & 0xFFFF'FFFFULL) != 0)) {
+    ERROR_AND_DIE_FMT("Invalid guest memory base 0x{:x} in {}-bit mode", Base, Config.Is64BitMode() ? 64 : 32);
+  }
+
+  GuestMemoryBase = Base;
+}
+
 void ContextImpl::HandleCallback(FEXCore::Core::InternalThreadState* Thread, uint64_t RIP) {
   static_cast<ContextImpl*>(Thread->CTX)->Dispatcher->ExecuteJITCallback(Thread->CurrentFrame, RIP);
 }
@@ -431,6 +441,7 @@ FEXCore::Core::InternalThreadState* ContextImpl::CreateThread(const FEXCore::Cor
 
   // Set up the thread manager state
   Thread->CurrentFrame->Thread = Thread;
+  Thread->CurrentFrame->GuestMemoryBase = GuestMemoryBase;
 
   InitializeCompiler(Thread);
 
@@ -594,8 +605,14 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       // Reset any block-specific state
       Thread->OpDispatcher->StartNewBlock();
 
+      // An instruction that couldn't be decoded ends its block, but isn't in the block's size. What was read of it needs the check too.
+      uint64_t ReadLength = Block.Size;
+      if (Block.NumInstructions) {
+        const auto& LastInst = Block.DecodedInstructions[Block.NumInstructions - 1];
+        ReadLength += LastInst.InstSize ? 0 : LastInst.GuestCRCSize;
+      }
       const bool ValidateCode = Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection ||
-                                SyscallHandler->NeedsCodeValidation(Thread, Block.Entry, Block.Size);
+                                SyscallHandler->NeedsCodeValidation(Thread, Block.Entry, ReadLength);
 
       const uint64_t InstsInBlock = Block.NumInstructions;
       if (InstsInBlock == 0) {
@@ -614,7 +631,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
 #ifdef ZYDIS_DISASSEMBLER
         if (FEXCore::Config::Get_X86DISASSEMBLE()) {
-          const uint8_t* InstBytes = reinterpret_cast<const uint8_t*>(InstAddress);
+          const uint8_t* InstBytes = GuestToHost<const uint8_t>(InstAddress);
           ZydisDisassembledInstruction ZydisInst;
           if (ZYAN_SUCCESS(ZydisDisassembleIntel(ZydisMachineMode, InstAddress, InstBytes, DecodedInfo->InstSize, &ZydisInst))) {
             LogMan::Msg::IFmt("    {:#x}: {}", InstAddress, ZydisInst.text);
@@ -644,16 +661,17 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
         }
 
-        if (ValidateCode) {
-          auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
+        // There is nothing to compare if not a single byte could be read. The block is dropped when such memory becomes executable.
+        const uint8_t CheckedSize = DecodedInfo->GuestCRCSize ? DecodedInfo->GuestCRCSize : DecodedInfo->InstSize;
+        if (ValidateCode && CheckedSize) {
+          auto ExistingCodePtr = GuestToHost<uint8_t>(InstAddress);
           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
 
           // The code in memory may have changed since it was decoded, so take the checksum of what was decoded if there is one.
-          auto Value = DecodedInfo->GuestCRC ? DecodedInfo->GuestCRC : FEXCore::Utils::crc32(ExistingCodePtr, DecodedInfo->InstSize);
-          auto CRC = WantsDiskCachePatching ?
-                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
-                       Thread->OpDispatcher->Constant(Value);
-          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, DecodedInfo->InstSize);
+          auto Value = DecodedInfo->GuestCRCSize ? DecodedInfo->GuestCRC : FEXCore::Utils::crc32(ExistingCodePtr, CheckedSize);
+          auto CRC = WantsDiskCachePatching ? Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, InstAddress, CheckedSize) :
+                                              Thread->OpDispatcher->Constant(Value);
+          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, CheckedSize);
 
           auto InvalidateCodeCond = Thread->OpDispatcher->CondJump(CodeChanged);
 
@@ -1006,7 +1024,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
       if (DebugData && DebugData->Relocations) {
         Relocations = *DebugData->Relocations;
       }
-      std::span<const uint8_t> GuestCode = {reinterpret_cast<const uint8_t*>(StartAddr), Length};
+      std::span<const uint8_t> GuestCode = {GuestToHost<const uint8_t>(StartAddr), Length};
       const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
         NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
       DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
@@ -1185,9 +1203,9 @@ void ContextImpl::MonoBackpatcherWrite(FEXCore::Core::CpuStateFrame* Frame, uint
     auto lk = GuardSignalDeferringSection(CTX->CodeInvalidationMutex, Thread);
 
     if (Size == 8) {
-      *reinterpret_cast<uint64_t*>(Address) = Value;
+      *CTX->GuestToHost<uint64_t>(Address) = Value;
     } else if (Size == 4) {
-      *reinterpret_cast<uint32_t*>(Address) = Value;
+      *CTX->GuestToHost<uint32_t>(Address) = Value;
     } else {
       ERROR_AND_DIE_FMT("Unexpected write size for backpatcher: {}", Size);
     }

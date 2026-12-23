@@ -133,6 +133,7 @@ uint8_t Decoder::ReadByte() {
   }
 
   Instruction[InstructionSize] = *Byte;
+  AddReadBytes(1);
   InstructionSize++;
   return *Byte;
 }
@@ -158,6 +159,7 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
     std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
     if (InstructionSize + Size <= MAX_INST_SIZE) {
       std::memcpy(&Instruction[InstructionSize], &Res, Size);
+      AddReadBytes(Size);
     }
   } else {
     HitNonExecutableRange = true;
@@ -682,6 +684,7 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
   DecodeInst->InstSize = InstructionSize;
   if (InstructionSize <= MAX_INST_SIZE) {
     DecodeInst->GuestCRC = FEXCore::Utils::crc32(Instruction.data(), InstructionSize);
+    DecodeInst->GuestCRCSize = InstructionSize;
   }
   return DecodedBlockStatus::SUCCESS;
 }
@@ -860,6 +863,7 @@ Decoder::DecodedBlockStatus Decoder::NormalOpHeader(const FEXCore::X86Tables::X8
 
 Decoder::DecodedBlockStatus Decoder::DecodeInstructionImpl(uint64_t PC) {
   InstructionSize = 0;
+  ReadSize = 0;
   LastEscapePrefix = 0;
   Instruction.fill(0);
 
@@ -1104,7 +1108,9 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
     const auto InstSize = DecodeInst->InstSize;
     DecodeInst->TableInfo = nullptr;
     DecodeInst->InstSize = 0;
-    DecodeInst->GuestCRC = 0;
+    // Code that checks itself must notice when these bytes become a valid instruction, so it checks what was read of this one.
+    DecodeInst->GuestCRC = FEXCore::Utils::crc32(Instruction.data(), ReadSize);
+    DecodeInst->GuestCRCSize = ReadSize;
 
     // A decode error can be caused by substituting zero for an inaccessible
     // instruction byte, so the instruction fetch fault takes priority.
@@ -1387,7 +1393,7 @@ const Decoder::DecodeStream Decoder::AdjustAddrForSpecialRegion(const uint8_t* _
 
   return DecodeStream {
     .InstStream = _InstStream - EntryPoint + RIP,
-    .AdjustedInstStream = _InstStream - EntryPoint + RIP,
+    .AdjustedInstStream = CTX->GuestToHost<const uint8_t>(reinterpret_cast<uint64_t>(_InstStream) - EntryPoint + RIP),
   };
 }
 

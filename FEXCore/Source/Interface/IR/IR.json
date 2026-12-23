@@ -534,6 +534,12 @@
         "DestSize": "Size"
       },
 
+      "SSA = LoadMemHost RegisterClass:$Class, OpSize:#Size, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale": {
+        "Desc": ["LoadMem for FEX's own memory. Addr is a host address, which a guest memory base isn't added to."],
+        "Inline": ["", "Mem"],
+        "DestSize": "Size"
+      },
+
       "SSA:$Value1, SSA:$Value2 = LoadMemPair RegisterClass:$Class, OpSize:#Size, GPR:$Addr, u32:$Offset": {
         "Desc": ["Load a pair of values from memory."],
         "DestSize": "Size",
@@ -545,6 +551,13 @@
                   "Zero Extends if value's type is too small",
                   "Truncates if value's type is too large"
                 ],
+        "Inline": ["Zero", "", "Mem"],
+        "HasSideEffects": true,
+        "DestSize": "Size"
+      },
+
+      "StoreMemHost RegisterClass:$Class, OpSize:#Size, SSA:$Value, GPR:$Addr, GPR:$Offset, OpSize:$Align, MemOffsetType:$OffsetType, u8:$OffsetScale": {
+        "Desc": ["StoreMem for FEX's own memory. Addr is a host address, which a guest memory base isn't added to."],
         "Inline": ["Zero", "", "Mem"],
         "HasSideEffects": true,
         "DestSize": "Size"
