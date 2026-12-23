@@ -657,7 +657,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
         // that more explicitly later.
         Thread->OpDispatcher->FlushRegisterCache(true);
 
-        if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+        const bool CanHaveSideEffects = Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo);
+        if (CanHaveSideEffects) {
+          Thread->OpDispatcher->StoreHeldX87AndMMX();
+        }
+        if (ExtendedDebugInfo || CanHaveSideEffects) {
           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
         }
 

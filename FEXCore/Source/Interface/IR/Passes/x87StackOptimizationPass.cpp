@@ -69,22 +69,26 @@ public:
 
   void push(const T& Value) {
     rotate();
-    buffer.front() = {StackSlot::VALID, Value};
+    setTop(Value);
   }
 
   // Rotate the elements with the direction controlled by Right
   void rotate(bool Right = true) {
     if (Right) {
       std::rotate(buffer.begin(), buffer.end() - 1, buffer.end());
+      std::rotate(InContext.begin(), InContext.end() - 1, InContext.end());
       TopOffset++;
     } else {
       std::rotate(buffer.begin(), buffer.begin() + 1, buffer.end());
+      std::rotate(InContext.begin(), InContext.begin() + 1, InContext.end());
       TopOffset--;
     }
   }
 
   void pop() {
     buffer.front() = {StackSlot::INVALID, T::Invalid};
+    InContext.front() = false;
+    TagsChanged = true;
     rotate(false);
   }
 
@@ -93,7 +97,9 @@ public:
   }
 
   void setTop(const T& Value, size_t Offset = 0) {
+    TagsChanged |= !isValid(Offset);
     buffer[Offset] = {StackSlot::VALID, Value};
+    InContext[Offset] = false;
   }
 
   bool isValid(size_t Offset) const {
@@ -102,6 +108,8 @@ public:
 
   void clear() {
     buffer.fill({StackSlot::UNUSED, T::Invalid});
+    InContext.fill(false);
+    TagsChanged = false;
     TopOffset = 0;
   }
 
@@ -121,7 +129,14 @@ public:
 
   void setTagInvalid(size_t Index) {
     buffer[Index].Type = StackSlot::INVALID;
+    TagsChanged = true;
   }
+
+  // Whether the context has the value already. This stays true while the top moves, as the register of the value does not change.
+  std::array<bool, size> InContext {};
+
+  // Whether an element became valid or invalid since the tags were written to the context.
+  bool TagsChanged = false;
 
   // Returns a mask to set in AbridgedTagWord
   uint8_t getValidMask() const {
@@ -705,11 +720,12 @@ Ref X87StackOptimization::SynchronizeStackValues() {
   for (size_t i = 0; i < StackData.size; ++i) {
     const auto& [Valid, StackMember] = StackData.top(i);
 
-    if (Valid == StackSlot::VALID) {
+    if (Valid == StackSlot::VALID && !StackData.InContext[i]) {
       StoreStackValueAtOffset_Slow(StackMember.StackDataNode, i, false);
+      StackData.InContext[i] = true;
     }
   }
-  { // Set valid tags
+  if (StackData.TagsChanged) { // Set valid tags
     uint8_t ValidMask = StackData.getValidMask();
     uint8_t InvalidMask = StackData.getInvalidMask();
     for (auto& Elem : TopValidCache) {
@@ -719,6 +735,7 @@ Ref X87StackOptimization::SynchronizeStackValues() {
       InvalidMask >>= 1;
     }
     FlushValidPending = true;
+    StackData.TagsChanged = false;
   }
 
   return TopValue;

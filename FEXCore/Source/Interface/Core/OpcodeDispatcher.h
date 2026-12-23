@@ -159,6 +159,7 @@ public:
     // Starting in the X87 state is better than starting in MMX state because
     // MMX state is more work to initialize.
     MMXState = MMXState_X87;
+    X87Held = false;
 
     // New block needs to reset segment telemetry.
     SegmentsNeedReadCheck = ~0U;
@@ -1271,6 +1272,22 @@ public:
     RegCache.Partial &= ~Mask;
   }
 
+  // The x87 stack and the MMX registers are held in values of the block and otherwise reach the context at its end. A guest exception and
+  // the context of a suspended thread are made from the CPU context, and so is the state in which the guest goes on after a handler. So an
+  // instruction that can fault has to find what the instructions before it left. The reduced precision mode is chosen for speed and goes
+  // without this for x87.
+  void StoreHeldX87AndMMX() {
+    if (MMXState == MMXState_MMX) {
+      constexpr uint64_t MMXMask = ((1ull << (MM7Index - MM0Index + 1)) - 1) << MM0Index;
+      if (RegCache.Written & MMXMask) {
+        FlushRegisterCache(false, true);
+      }
+    } else if (X87Held && !ReducedPrecisionMode) {
+      _SyncStackToSlow();
+    }
+    X87Held = false;
+  }
+
   IR::OpSize GetGPROpSize() const {
     return Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit;
   }
@@ -1278,7 +1295,11 @@ public:
 protected:
   void RecordX87Use() override {
     CurrentHeader->HasX87 = true;
+    X87Held = true;
   }
+
+  // Whether there was an x87 operation since the stack was written to the context.
+  bool X87Held {};
 
   void SaveNZCV(IROps Op = OP_DUMMY) override {
     /* Some opcodes are conservatively marked as clobbering flags, but in fact
