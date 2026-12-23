@@ -134,9 +134,41 @@ struct FrontendThreadData {
   CHPE_V2_CPU_AREA_INFO CpuArea {};
 
   FrontendThreadData(const TLS& TLS) {
+    const auto* InitArea = TLS.CpuArea();
+    CpuArea.InSyscallCallback = InitArea->InSyscallCallback;
     CpuArea.SuspendDoorbell = reinterpret_cast<ULONG*>(&TLS.ThreadState()->CurrentFrame->SuspendDoorbell);
     TLS.CpuArea() = &CpuArea;
+    // Take over a suspension that came before. The order matters, as another one can come at any time.
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    if (*static_cast<volatile ULONG*>(InitArea->SuspendDoorbell)) {
+      *CpuArea.SuspendDoorbell = -1;
+    }
   }
+};
+
+// A recursive mutex whose owner is never suspended while it holds or waits for it. The thread that suspends another one can
+// need the mutex itself, for example to allocate memory or to terminate the other, and would then wait for good.
+// While InSyscallCallback isn't 0, a suspension only sets the doorbell, and the thread stops when it next enters a block.
+// Some memory notifications hold the mutex over a whole system call, and others can come below them, so this is a count.
+class SuspendSafeMutex {
+public:
+  void lock() {
+    if (auto* Area = TLS(NtCurrentTeb()).CpuArea()) {
+      ++Area->InSyscallCallback;
+    }
+    Mutex.lock();
+  }
+
+  void unlock() {
+    Mutex.unlock();
+    // Another thread can handle the second notification of a pair that comes from another process, so the count can be 0.
+    if (auto* Area = TLS(NtCurrentTeb()).CpuArea(); Area && Area->InSyscallCallback) {
+      --Area->InSyscallCallback;
+    }
+  }
+
+private:
+  std::recursive_mutex Mutex;
 };
 
 class WowSyscallHandler;
@@ -159,7 +191,7 @@ std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
 std::optional<FEX::Windows::ImageTracker> ImageTracker;
 
 // Recursive, as an invalidation can come while a notification of the memory that it frees or changes still holds it.
-std::recursive_mutex ThreadCreationMutex;
+SuspendSafeMutex ThreadCreationMutex;
 // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
 std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
 
@@ -651,6 +683,13 @@ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
 
 void BTCpuThreadInit() {
   static constexpr size_t DefaultWow64CS {4};
+  const auto TLS = GetTLS();
+  // Holds a suspension back until the thread has its own area, as the mutex is locked before.
+  ULONG InitDoorbell {};
+  CHPE_V2_CPU_AREA_INFO InitArea {};
+  InitArea.SuspendDoorbell = &InitDoorbell;
+  TLS.CpuArea() = &InitArea;
+
   std::scoped_lock Lock(ThreadCreationMutex);
   FEX::Windows::InitCRTThread();
   auto* Thread = CTX->CreateThread();
@@ -675,7 +714,6 @@ void BTCpuThreadInit() {
 
   FEX::Windows::CallRetStack::InitializeThread(Thread);
 
-  const auto TLS = GetTLS();
   TLS.ThreadState() = Thread;
 
   Thread->FrontendPtr = new FrontendThreadData(TLS);
