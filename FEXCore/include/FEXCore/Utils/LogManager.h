@@ -80,6 +80,8 @@ namespace Msg {
   using MsgHandler = void (*)(DebugLevels Level, const char* Message);
   FEX_DEFAULT_VISIBILITY void InstallHandler(MsgHandler Handler);
   FEX_DEFAULT_VISIBILITY void UnInstallHandler();
+  // Paneport: for the messages of ERROR_AND_DIE_FMT while no other handler is installed.
+  FEX_DEFAULT_VISIBILITY void InstallFatalHandler(MsgHandler Handler);
 
   // Fmt-capable interface.
 

@@ -40,12 +40,14 @@ void UnimplementedLog(const char* Func) {
 } // namespace FEX::Windows::Logging
 namespace FEX::Windows::Logging {
 void Init() {
+  WineDbgOut = reinterpret_cast<decltype(WineDbgOut)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"));
+  LogMan::Msg::InstallFatalHandler(MsgHandler);
+
   FEX_CONFIG_OPT(SilentLog, SILENTLOG);
   if (SilentLog()) {
     return;
   }
 
-  WineDbgOut = reinterpret_cast<decltype(WineDbgOut)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"));
   if (!WineDbgOut) {
     const auto Path = fextl::fmt::format("{}\\fex-{}.log", getenv("LOCALAPPDATA"), GetCurrentProcessId());
     LogFile = fopen(Path.c_str(), "a");

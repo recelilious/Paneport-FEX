@@ -39,10 +39,18 @@ namespace Msg {
     Handler = nullptr;
   }
 
+  // Paneport: takes the messages of ERROR_AND_DIE_FMT while there is no other handler. A process that ends on purpose
+  // says why, also when its log is off.
+  static MsgHandler FatalHandler {};
+  void InstallFatalHandler(MsgHandler _Handler) {
+    FatalHandler = _Handler;
+  }
+
   void MFmtImpl(DebugLevels level, const char* fmt, const fmt::format_args& args) {
-    if (Handler) {
+    const auto Receiver = Handler || level != ASSERT ? Handler : FatalHandler;
+    if (Receiver) {
       const auto msg = fextl::fmt::vformat(fmt, args);
-      Handler(level, msg.c_str());
+      Receiver(level, msg.c_str());
     }
   }
 
