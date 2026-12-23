@@ -67,6 +67,7 @@ namespace DiskCache {
     const auto Rest = BlobWithoutGuestCode.subspan(sizeof(Header));
 
     XXH3_state_t HashState;
+    XXH3_INITSTATE(&HashState);
     XXH3_64bits_reset_withSeed(&HashState, LookupKey);
     XXH3_64bits_update(&HashState, &Header, sizeof(Header));
     XXH3_64bits_update(&HashState, Rest.data(), Rest.size());
@@ -283,7 +284,8 @@ namespace DiskCache {
       IndexEntry NewEntry {this, IndexBlobCommon->cache_db_file_offset, IndexBlobCommon->size, IndexBlobExtra->GuestSize, IndexBlobExtra->GuestHash};
       NewEntry.GuestExtents.resize(IndexBlobExtra->GuestExtentsCount);
       memcpy(NewEntry.GuestExtents.data(), GuestExtents, IndexBlobExtra->GuestExtentsCount * sizeof(uint32_t));
-      bool ExtentsValid = true;
+      // The footprint is the hash of the extents, which say what a lookup compares and which pages it tracks.
+      bool ExtentsValid = XXH3_64bits(NewEntry.GuestExtents.data(), NewEntry.GuestExtents.size() * sizeof(uint32_t)) == IndexBlobExtra->GuestFootprint;
       for (uint32_t i = 0; i < NewEntry.GuestExtents.size(); i += 2) {
         if ((uint64_t)NewEntry.GuestExtents[i] + NewEntry.GuestExtents[i + 1] > IndexBlobExtra->GuestSize) {
           ExtentsValid = false;
