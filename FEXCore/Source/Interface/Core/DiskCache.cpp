@@ -209,8 +209,9 @@ namespace DiskCache {
     File::File::FileHandleType CacheFileHandle = CacheFOZ.GetHandle();
     if (FileMapper && CacheFileHandle != (File::File::FileHandleType)-1) {
       CacheFileMapping = reinterpret_cast<uint8_t*>(FileMapper(CacheFileHandle, ReadOnly ? CacheFOZ.Size() : BIG_MAPPING_SIZE));
-      CacheFileSize = CacheFOZ.Size();
     }
+    // also without a mapping, for the limit of the file's size
+    CacheFileSize = CacheFOZ.Size();
 
     this->ReadOnly = ReadOnly;
     return true;
@@ -234,7 +235,9 @@ namespace DiskCache {
 
   bool IndexedDB::Discard() {
     // The index goes first. Without it, what is left of the other file is only wasted space.
-    return IndexFOZ.Discard() && CacheFOZ.Discard();
+    const bool Discarded = IndexFOZ.Discard() && CacheFOZ.Discard();
+    CacheFileSize = CacheFOZ.Size();
+    return Discarded;
   }
 
   bool IndexedDB::PopulateIndex(Index& CacheIndex, bool& FoundMetadata) {
@@ -370,10 +373,8 @@ namespace DiskCache {
     CacheFOZ.Unlock();
     IndexFOZ.Unlock();
 
-    // publish new file size for memory-mapped reads
-    if (CacheFileMapping) {
-      CacheFileSize = BlobOffset + Blob.size();
-    }
+    // publish new file size for memory-mapped reads and the size limit
+    CacheFileSize = BlobOffset + Blob.size();
 
     return true;
   }
