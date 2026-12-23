@@ -131,9 +131,14 @@ namespace DiskCache {
 
   using Index = fextl::robin_map<uint64_t, IndexCacheHead>;
 
+  // for opening files, which a guest's start waits for
+  static constexpr uint32_t OPEN_LOCK_TIMEOUT_MS = 100;
+
   class FOZFile {
   public:
     bool Open(const fextl::string& CacheFileName, bool ReadOnly);
+    // Empties the file, which stays open. The caller holds its lock.
+    bool Discard();
     bool Lock(uint32_t TimeoutMS) {
       if (!FD) {
         return false;
@@ -155,8 +160,6 @@ namespace DiskCache {
     bool WriteBlob(const MesaFOZ::foz_payload_key& Key, std::span<const std::span<const uint8_t>> BlobChunks, uint64_t& OutBlobOffset);
 
   private:
-    static constexpr uint32_t OPEN_LOCK_TIMEOUT_MS = 100;
-
     fextl::string FileName;
     fextl::unique_ptr<File::File> FD;
     bool ReadOnly = false;
@@ -165,7 +168,12 @@ namespace DiskCache {
   class IndexedDB {
   public:
     bool Open(const fextl::string& CacheDBName, bool ReadOnly);
-    void PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
+    // Returns false if the files are damaged or don't belong together, with the sound entries in the index all the same.
+    bool PopulateIndex(Index& CacheIndex, bool& FoundMetadata);
+    // Empties both files. The caller holds their locks.
+    bool Discard();
+    bool Lock(uint32_t TimeoutMS);
+    void Unlock();
     bool ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob);
     bool StoreCacheBlob(const MesaFOZ::foz_payload_key& UniqueKey, uint64_t LookupKey, std::span<const uint8_t> Blob,
                         MesaFOZ::mesa_index_db_file_entry& IndexEntry, std::span<const uint8_t> IndexBlob);

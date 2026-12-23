@@ -114,6 +114,12 @@ namespace DiskCache {
       }
     }
 
+    if (!Valid && !ReadOnly && (TookLock || FD->Lock(OPEN_LOCK_TIMEOUT_MS))) {
+      // The start of the file is damaged. If the other file of the database needs what was in this one, PopulateIndex finds out.
+      TookLock = true;
+      Valid = Discard();
+    }
+
     if (TookLock) {
       FD->Unlock();
     }
@@ -122,6 +128,12 @@ namespace DiskCache {
       FD.reset();
     }
     return Valid;
+  }
+
+  bool FOZFile::Discard() {
+    const File::File Emptied {FileName.c_str(),
+                              File::FileModes::READ | File::FileModes::WRITE | File::FileModes::CREATE | File::FileModes::TRUNCATE, false};
+    return Emptied.IsValid() && FD->PWrite(MesaFOZ::stream_reference_magic_and_version, FOZ_REF_MAGIC_SIZE, 0) == FOZ_REF_MAGIC_SIZE;
   }
 
   ssize_t FOZFile::Size() {
@@ -204,20 +216,42 @@ namespace DiskCache {
     return true;
   }
 
-  void IndexedDB::PopulateIndex(Index& CacheIndex, bool& FoundMetadata) {
+  bool IndexedDB::Lock(uint32_t TimeoutMS) {
+    if (!CacheFOZ.Lock(TimeoutMS)) {
+      return false;
+    }
+    if (!IndexFOZ.Lock(TimeoutMS)) {
+      CacheFOZ.Unlock();
+      return false;
+    }
+    return true;
+  }
+
+  void IndexedDB::Unlock() {
+    CacheFOZ.Unlock();
+    IndexFOZ.Unlock();
+  }
+
+  bool IndexedDB::Discard() {
+    // The index goes first. Without it, what is left of the other file is only wasted space.
+    return IndexFOZ.Discard() && CacheFOZ.Discard();
+  }
+
+  bool IndexedDB::PopulateIndex(Index& CacheIndex, bool& FoundMetadata) {
     fextl::vector<uint8_t> Data;
     if (!IndexFOZ.ReadAll(Data)) {
-      return;
+      return true;
     }
 
     ssize_t CacheFOZSize = CacheFOZ.Size();
     if (CacheFOZSize < 0) {
-      return;
+      return true;
     }
 
     const uint8_t* IndexDataStart = Data.data();
     const size_t IndexDataSize = Data.size();
     size_t ReadOffset = 0;
+    bool Sound = true;
     while (ReadOffset + sizeof(MesaFOZ::foz_payload_key) + sizeof(MesaFOZ::foz_payload_header) <= IndexDataSize) {
       const auto* FOZKey = reinterpret_cast<const MesaFOZ::foz_payload_key*>(IndexDataStart + ReadOffset);
       ReadOffset += sizeof(MesaFOZ::foz_payload_key);
@@ -227,56 +261,56 @@ namespace DiskCache {
       uint64_t IndexBlobSize = sizeof(MesaFOZ::mesa_index_db_file_entry) + sizeof(IndexExtraBlobHeader);
 
       if (FOZHeader->payload_size < IndexBlobSize || ReadOffset + FOZHeader->payload_size > IndexDataSize) {
-        break;
+        return false;
       }
       const auto* IndexBlobCommon = reinterpret_cast<const MesaFOZ::mesa_index_db_file_entry*>(IndexDataStart + ReadOffset);
       ReadOffset += sizeof(MesaFOZ::mesa_index_db_file_entry);
       const auto* IndexBlobExtra = reinterpret_cast<const IndexExtraBlobHeader*>(IndexDataStart + ReadOffset);
       ReadOffset += sizeof(IndexExtraBlobHeader);
 
-      // skip corrupt (carefully) so we don't have to figure that out in the hot path later
-      if (IndexBlobCommon->cache_db_file_offset > (uint64_t)CacheFOZSize ||
-          IndexBlobCommon->size > (uint64_t)CacheFOZSize - IndexBlobCommon->cache_db_file_offset) {
-        continue;
-      }
-      if (IndexBlobExtra->GuestSize + sizeof(BlobFixedHeader) > IndexBlobCommon->size) {
-        continue;
-      }
       IndexBlobSize += IndexBlobExtra->GuestExtentsCount * sizeof(uint32_t);
       if (FOZHeader->payload_size != IndexBlobSize) {
-        break;
+        return false;
       }
       const auto* GuestExtents = reinterpret_cast<const uint32_t*>(IndexDataStart + ReadOffset);
       ReadOffset += IndexBlobExtra->GuestExtentsCount * sizeof(uint32_t);
-      if (FOZKey->bytes[39] != 0xFF) {
-        IndexEntry NewEntry {this, IndexBlobCommon->cache_db_file_offset, IndexBlobCommon->size, IndexBlobExtra->GuestSize,
-                             IndexBlobExtra->GuestHash};
-        NewEntry.GuestExtents.resize(IndexBlobExtra->GuestExtentsCount);
-        memcpy(NewEntry.GuestExtents.data(), GuestExtents, IndexBlobExtra->GuestExtentsCount * sizeof(uint32_t));
-        bool ExtentsValid = true;
-        for (uint32_t i = 0; i < NewEntry.GuestExtents.size(); i += 2) {
-          if ((uint64_t)NewEntry.GuestExtents[i] + NewEntry.GuestExtents[i + 1] > IndexBlobExtra->GuestSize) {
-            ExtentsValid = false;
-            break;
-          }
-        }
-        if (!ExtentsValid) {
-          continue;
-        }
-        auto It = CacheIndex.find(IndexBlobCommon->hash);
-        if (It == CacheIndex.end()) {
-          CacheIndex.emplace(IndexBlobCommon->hash, IndexCacheHead {std::move(NewEntry), IndexBlobExtra->GuestFootprint, nullptr});
-        } else {
-          if (!It->second.MoreEntries.get()) {
-            It->second.MoreEntries = fextl::make_unique<fextl::multimap<uint64_t, IndexEntry>>();
-          }
-          It->second.MoreEntries->insert({IndexBlobExtra->GuestFootprint, std::move(NewEntry)});
-        }
-      } else {
+      if (FOZKey->bytes[39] == 0xFF) {
         FoundMetadata = true;
+        continue;
+      }
+
+      // skip corrupt (carefully) so we don't have to figure that out in the hot path later
+      if (IndexBlobCommon->cache_db_file_offset > (uint64_t)CacheFOZSize ||
+          IndexBlobCommon->size > (uint64_t)CacheFOZSize - IndexBlobCommon->cache_db_file_offset ||
+          IndexBlobExtra->GuestSize + sizeof(BlobFixedHeader) > IndexBlobCommon->size || IndexBlobExtra->GuestExtentsCount % 2 != 0) {
+        Sound = false;
+        continue;
+      }
+      IndexEntry NewEntry {this, IndexBlobCommon->cache_db_file_offset, IndexBlobCommon->size, IndexBlobExtra->GuestSize, IndexBlobExtra->GuestHash};
+      NewEntry.GuestExtents.resize(IndexBlobExtra->GuestExtentsCount);
+      memcpy(NewEntry.GuestExtents.data(), GuestExtents, IndexBlobExtra->GuestExtentsCount * sizeof(uint32_t));
+      bool ExtentsValid = true;
+      for (uint32_t i = 0; i < NewEntry.GuestExtents.size(); i += 2) {
+        if ((uint64_t)NewEntry.GuestExtents[i] + NewEntry.GuestExtents[i + 1] > IndexBlobExtra->GuestSize) {
+          ExtentsValid = false;
+          break;
+        }
+      }
+      if (!ExtentsValid) {
+        Sound = false;
+        continue;
+      }
+      auto It = CacheIndex.find(IndexBlobCommon->hash);
+      if (It == CacheIndex.end()) {
+        CacheIndex.emplace(IndexBlobCommon->hash, IndexCacheHead {std::move(NewEntry), IndexBlobExtra->GuestFootprint, nullptr});
+      } else {
+        if (!It->second.MoreEntries.get()) {
+          It->second.MoreEntries = fextl::make_unique<fextl::multimap<uint64_t, IndexEntry>>();
+        }
+        It->second.MoreEntries->insert({IndexBlobExtra->GuestFootprint, std::move(NewEntry)});
       }
     }
-    // could truncate/delete index if we don't end up perfectly at end here
+    return Sound && ReadOffset == IndexDataSize;
   }
 
   bool IndexedDB::ReadCacheBlob(uint64_t Offset, std::span<uint8_t> OutBlob) {
@@ -304,9 +338,7 @@ namespace DiskCache {
       return false;
     }
 
-    if (!CacheFOZ.Lock(STORE_LOCK_TIMEOUT_MS) || !IndexFOZ.Lock(STORE_LOCK_TIMEOUT_MS)) {
-      CacheFOZ.Unlock();
-      IndexFOZ.Unlock();
+    if (!Lock(STORE_LOCK_TIMEOUT_MS)) {
       return false;
     }
 
@@ -364,7 +396,19 @@ namespace DiskCache {
       return false;
     }
 
-    CurDB->PopulateIndex(Index, FoundMetadata);
+    // A process that stores a block holds both locks, so what is seen under them is never half of an entry.
+    const bool Locked = !ReadOnly && CurDB->Lock(OPEN_LOCK_TIMEOUT_MS);
+    const bool Sound = CurDB->PopulateIndex(Index, FoundMetadata);
+    if (Locked && !Sound) {
+      // What is appended behind a cut entry would never be found again, and in a cut file it would take the place of blocks that the index
+      // still names. Start anew. The database that can be written is the first one, so all of the index is its.
+      Index.clear();
+      FoundMetadata = false;
+      CurDB->Discard();
+    }
+    if (Locked) {
+      CurDB->Unlock();
+    }
 
     if (ReadOnly) {
       ROCacheDBs.push_back(std::move(CurDB));
