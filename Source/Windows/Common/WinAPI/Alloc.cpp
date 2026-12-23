@@ -12,6 +12,8 @@
 #include <processenv.h>
 #include "../Priv.h"
 
+#include "../CRT/CRT.h"
+
 #ifndef _M_ARM64EC
 namespace {
 SYSTEM_BASIC_INFORMATION BasicInfo;
@@ -29,6 +31,28 @@ MEM_ADDRESS_REQUIREMENTS MakeWOW64AddressReqs() {
 }
 } // namespace
 #endif
+
+namespace FEX::Windows {
+void* ReserveAligned(size_t Size, size_t Alignment) {
+  constexpr size_t Granularity = 64 * 1024;
+  MEM_ADDRESS_REQUIREMENTS AddrReq {};
+#ifndef _M_ARM64EC
+  AddrReq = MakeWOW64AddressReqs();
+#endif
+  AddrReq.Alignment = Alignment > Granularity ? Alignment : 0;
+
+  MEM_EXTENDED_PARAMETER ExtParam {};
+  ExtParam.Type = MemExtendedParameterAddressRequirements;
+  ExtParam.Pointer = &AddrReq;
+
+  void* Base {};
+  SIZE_T ReservedSize = Size;
+  if (NtAllocateVirtualMemoryEx(NtCurrentProcess(), &Base, &ReservedSize, MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE, &ExtParam, 1)) {
+    return nullptr;
+  }
+  return Base;
+}
+} // namespace FEX::Windows
 
 DLLEXPORT_FUNC(void*, VirtualAlloc, (void* lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect)) {
   NTSTATUS Status;
