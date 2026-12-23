@@ -1288,7 +1288,8 @@ public:
       RegCache.Written &= ~Bits;
     }
 
-    if (X87Held && !ReducedPrecisionMode) {
+    // In the MMX state the whole x87 state is in the context already. Another write would drop the cached registers.
+    if (X87Held && MMXState == MMXState_X87 && !ReducedPrecisionMode) {
       _SyncStackToSlow();
     }
     X87Held = false;

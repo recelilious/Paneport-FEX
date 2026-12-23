@@ -934,6 +934,10 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
 
   CodeData.EntryPoints.clear();
 
+  // The host addresses of a previous attempt can differ from this one's.
+  DebugData->Subblocks.clear();
+  DebugData->GuestOpcodes.clear();
+
   // Fairly excessive buffer range to make sure we don't overflow
   // One page baseline, plus SSANodeMultipler bytes, plus the guard region.
   const uint32_t DesiredBufferRange =
