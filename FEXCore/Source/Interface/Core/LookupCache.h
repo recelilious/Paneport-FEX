@@ -370,8 +370,9 @@ public:
   uintptr_t GetScaledL1PointerMask() const {
     return L1PointerMask << FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry));
   }
+  // Where L2's page pointers are, null while the L2 cache is disabled.
   uintptr_t GetPagePointer() const {
-    return PagePointer;
+    return L2CacheSize ? PagePointer : 0;
   }
   uintptr_t GetVirtualMemorySize() const {
     return VirtualMemSize;
@@ -453,11 +454,14 @@ private:
   // Maps from a page index to all blocks in the page that have at some point been fetched into L1/L2
   fextl::map<uint64_t, fextl::robin_set<uint64_t>> CachedCodePages;
 
+  // The start of the thread's range: L2's page pointers and memory, then L1. Without L2, the range is L1 alone.
   uintptr_t PagePointer;
   uintptr_t PageMemory;
   uintptr_t L1Pointer;
   uintptr_t L1PointerMask;
 
+  // L2's part of the range, zero while the L2 cache is disabled.
+  size_t L2CacheSize;
   size_t TotalCacheSize;
 
   // Start with 8k entries in L1 to give 128KB of L1 cache to each thread.
