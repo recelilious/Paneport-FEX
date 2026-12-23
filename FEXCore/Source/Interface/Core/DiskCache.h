@@ -102,6 +102,7 @@ namespace DiskCache {
       struct __attribute__((packed)) {
         uint8_t RegisterIndex;
         uint8_t ValueSize;
+        uint8_t SignExtend;
         uint32_t SiteOffset;
       } PatchableData;
     };

@@ -153,6 +153,7 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
   uint64_t Address = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize);
   LastFieldReadOffset = (uint8_t)InstructionSize;
   LastFieldReadSize = Size;
+  LastFieldSignExtended = false;
   if (CheckRangeExecutable(Address, Size)) {
     std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
     if (InstructionSize + Size <= MAX_INST_SIZE) {
@@ -655,6 +656,7 @@ Decoder::DecodedBlockStatus Decoder::NormalOp(const FEXCore::X86Tables::X86InstI
         } else {
           Literal = static_cast<int32_t>(Literal);
         }
+        LastFieldSignExtended = true;
         DecodeInst->Src[CurrentSrc].Data.Literal.Size = DestSize;
       }
 
@@ -1417,6 +1419,7 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
         LiteralToPatch->Type = X86Tables::DecodedOperand::OpType::LiteralPatchable;
         LiteralToPatch->Data.LiteralPatchable.FieldOffset = LastFieldReadOffset;
         LiteralToPatch->Data.LiteralPatchable.Width = LastFieldReadSize;
+        LiteralToPatch->Data.LiteralPatchable.SignExtended = LastFieldSignExtended;
       }
     }
   }
@@ -1517,6 +1520,7 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
       LiteralToPatch->Type = X86Tables::DecodedOperand::OpType::LiteralPatchable;
       LiteralToPatch->Data.LiteralPatchable.FieldOffset = LastFieldReadOffset;
       LiteralToPatch->Data.LiteralPatchable.Width = LastFieldReadSize;
+      LiteralToPatch->Data.LiteralPatchable.SignExtended = LastFieldSignExtended;
     }
   }
 }

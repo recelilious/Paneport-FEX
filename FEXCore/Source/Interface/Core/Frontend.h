@@ -148,6 +148,7 @@ private:
 
   uint8_t LastFieldReadOffset;
   uint8_t LastFieldReadSize;
+  bool LastFieldSignExtended;
 
   uint64_t ExecutableRangeBase {};
   uint64_t ExecutableRangeEnd {};

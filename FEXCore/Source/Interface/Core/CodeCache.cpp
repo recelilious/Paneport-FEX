@@ -548,18 +548,30 @@ static inline int64_t ReadLiveGuestData(uint64_t SiteAddress, uint8_t ValueSize)
   }
 }
 
-static inline void ApplyPatchableDataRelocation(uint64_t SiteAddress, uint8_t ValueSize, uint8_t RegisterIndex, CPU::Arm64Emitter& Emitter) {
-  Emitter.LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(RegisterIndex), ReadLiveGuestData(SiteAddress, ValueSize),
-                       CPU::Arm64Emitter::PadType::DOPAD);
+static inline void ApplyPatchableDataRelocation(uint64_t SiteAddress, uint8_t ValueSize, bool SignExtend, uint8_t RegisterIndex,
+                                                CPU::Arm64Emitter& Emitter) {
+  uint64_t Value = ReadLiveGuestData(SiteAddress, ValueSize);
+  if (!SignExtend && ValueSize < sizeof(Value)) {
+    // The decoder extends the immediate of an instruction like `mov eax, imm32` with zeros.
+    Value &= (1ULL << (ValueSize * 8)) - 1;
+  }
+  Emitter.LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(RegisterIndex), Value, CPU::Arm64Emitter::PadType::DOPAD);
 }
 
-static inline void ApplyPatchableRIPLiteralRelocation(uint64_t SiteAddress, uint8_t ValueSize, CPU::Arm64Emitter& Emitter) {
-  Emitter.dc64(SiteAddress + ValueSize + ReadLiveGuestData(SiteAddress, ValueSize));
-}
-
-static inline void ApplyPatchableRIPMoveRelocation(uint64_t SiteAddress, uint8_t ValueSize, uint8_t RegisterIndex, CPU::Arm64Emitter& Emitter) {
+// The target of a branch or of a RIP-relative access. A 32-bit guest's addresses wrap at 4GB.
+static inline uint64_t ReadLiveGuestTarget(ContextImpl& CTX, uint64_t SiteAddress, uint8_t ValueSize) {
   const uint64_t Target = SiteAddress + ValueSize + ReadLiveGuestData(SiteAddress, ValueSize);
-  Emitter.LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(RegisterIndex), Target, CPU::Arm64Emitter::PadType::DOPAD);
+  return CTX.Config.Is64BitMode() ? Target : static_cast<uint32_t>(Target);
+}
+
+static inline void ApplyPatchableRIPLiteralRelocation(ContextImpl& CTX, uint64_t SiteAddress, uint8_t ValueSize, CPU::Arm64Emitter& Emitter) {
+  Emitter.dc64(ReadLiveGuestTarget(CTX, SiteAddress, ValueSize));
+}
+
+static inline void ApplyPatchableRIPMoveRelocation(ContextImpl& CTX, uint64_t SiteAddress, uint8_t ValueSize, uint8_t RegisterIndex,
+                                                   CPU::Arm64Emitter& Emitter) {
+  Emitter.LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(RegisterIndex), ReadLiveGuestTarget(CTX, SiteAddress, ValueSize),
+                       CPU::Arm64Emitter::PadType::DOPAD);
 }
 
 static inline void ApplyPatchableCRCMoveRelocation(uint64_t SiteAddress, uint8_t ValueSize, uint8_t RegisterIndex, CPU::Arm64Emitter& Emitter) {
@@ -589,15 +601,15 @@ bool CodeCache::ApplyPackedCodeRelocations(uint64_t GuestEntry, std::span<std::b
     }
     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_DATA_MOVE: {
       ApplyPatchableDataRelocation(GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
-                                   Reloc.PatchableData.RegisterIndex, Emitter);
+                                   Reloc.PatchableData.SignExtend, Reloc.PatchableData.RegisterIndex, Emitter);
       break;
     }
     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_LITERAL: {
-      ApplyPatchableRIPLiteralRelocation(GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize, Emitter);
+      ApplyPatchableRIPLiteralRelocation(CTX, GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize, Emitter);
       break;
     }
     case FEXCore::CPU::RelocationTypes::RELOC_GUEST_PATCHABLE_RIP_MOVE: {
-      ApplyPatchableRIPMoveRelocation(GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
+      ApplyPatchableRIPMoveRelocation(CTX, GuestEntry + Reloc.PatchableData.SiteOffset, Reloc.PatchableData.ValueSize,
                                       Reloc.PatchableData.RegisterIndex, Emitter);
       break;
     }

@@ -956,9 +956,10 @@
         ]
       },
 
-      "GPR = PatchableGuestData OpSize:#Size, i64:$Value, i64:$SiteAddress, i64:$SiteSize": {
+      "GPR = PatchableGuestData OpSize:#Size, i64:$Value, i64:$SiteAddress, i64:$SiteSize, i1:$SignExtend": {
         "Desc": ["Loads Value in a patchable way",
-                 "On disk cache load the value is patched from live guest bytes at SiteAddress"
+                 "On disk cache load the value is patched from live guest bytes at SiteAddress,",
+                 "which are sign-extended or zero-extended as Value was"
                 ],
         "DestSize": "Size"
       },

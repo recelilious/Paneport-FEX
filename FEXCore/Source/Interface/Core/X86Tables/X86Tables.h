@@ -209,6 +209,7 @@ struct DecodedOperand {
       uint8_t Size;
       uint8_t FieldOffset;
       uint8_t Width;
+      bool SignExtended; // how Value was made from the field
     } LiteralPatchable;
     struct {
       int64_t Offset;

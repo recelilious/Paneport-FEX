@@ -4380,7 +4380,7 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
       if (Operand.Data.GPRIndirect.PatchableDisp) {
         A.Base = Add(GPRSize, A.Base,
                      _PatchableGuestData(OpSize::i64Bit, static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement),
-                                         Op->PC + Operand.Data.GPRIndirect.DispOffset, 4));
+                                         Op->PC + Operand.Data.GPRIndirect.DispOffset, 4, true));
       } else {
         A.Offset = static_cast<int32_t>(Operand.Data.GPRIndirect.Displacement);
       }
@@ -4432,7 +4432,7 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
       }
     } else if (Operand.Data.SIB.PatchableDisp) {
       Ref PatchedDisp =
-        _PatchableGuestData(OpSize::i64Bit, static_cast<int32_t>(Operand.Data.SIB.Offset), Op->PC + Operand.Data.SIB.DispOffset, 4);
+        _PatchableGuestData(OpSize::i64Bit, static_cast<int32_t>(Operand.Data.SIB.Offset), Op->PC + Operand.Data.SIB.DispOffset, 4, true);
       if (A.Base) {
         A.Base = Add(OpSize::i64Bit, A.Base, PatchedDisp);
       } else {
@@ -4447,7 +4447,7 @@ AddressMode OpDispatchBuilder::DecodeAddress(const X86Tables::DecodedOp& Op, con
     A.Base = _EntrypointOffset(GPRSize, Operand.Data.LiteralRelocation.EntrypointOffset);
   } else if (Operand.IsLiteralPatchable()) {
     A.Base = _PatchableGuestData(OpSize::i64Bit, Operand.Data.LiteralPatchable.Value, Op->PC + Operand.Data.LiteralPatchable.FieldOffset,
-                                 static_cast<uint64_t>(Operand.Data.LiteralPatchable.Width));
+                                 static_cast<uint64_t>(Operand.Data.LiteralPatchable.Width), Operand.Data.LiteralPatchable.SignExtended);
   } else {
     LOGMAN_MSG_A_FMT("Unknown Src Type: {}\n", Operand.Type);
   }

@@ -115,6 +115,7 @@ auto Arm64JITCore::InsertGuestPatchableRIPLiteral(uint64_t GuestRIP, uint64_t Si
                                  },
                                .RegisterIndex = 0, // unused
                                .ValueSize = ValueSize,
+                               .SignExtend = true,
                                // NOTE: Cache serialization will subtract the unit entry address later
                                .SiteAddress = SiteAddress},
       },
@@ -122,11 +123,12 @@ auto Arm64JITCore::InsertGuestPatchableRIPLiteral(uint64_t GuestRIP, uint64_t Si
 }
 
 void Arm64JITCore::InsertGuestPatchableMove(FEXCore::CPU::RelocationTypes Type, ARMEmitter::Register Reg, uint64_t Value,
-                                            uint64_t SiteAddress, uint8_t ValueSize) {
+                                            uint64_t SiteAddress, uint8_t ValueSize, bool SignExtend) {
   Relocation MoveABI = Relocation::Default();
   MoveABI.GuestPatchableData.Header = {.Offset = GetCursorOffset(), .Type = Type};
   MoveABI.GuestPatchableData.RegisterIndex = Reg.Idx();
   MoveABI.GuestPatchableData.ValueSize = ValueSize;
+  MoveABI.GuestPatchableData.SignExtend = SignExtend;
   MoveABI.GuestPatchableData.SiteAddress = SiteAddress;
 
   // this might get patched on disk cache load

@@ -96,7 +96,10 @@ struct RelocGuestPatchableData final {
 
   uint8_t ValueSize;
 
-  char Pad[2];
+  // RELOC_GUEST_PATCHABLE_DATA_MOVE only: whether the bytes at the site are sign-extended. Displacements always are.
+  uint8_t SignExtend;
+
+  char Pad[1];
 
   uint64_t SiteAddress;
 
