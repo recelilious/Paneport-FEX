@@ -18,6 +18,9 @@
 #include <FEXCore/Utils/TypeDefines.h>
 #include <FEXHeaderUtils/Filesystem.h>
 
+#include <git_version.h>
+
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <atomic>
@@ -423,7 +426,10 @@ namespace DiskCache {
     struct __attribute__((packed)) {
       uint16_t FormatVersion;
       uint64_t HostFeaturesHash;
+      uint8_t FEXVersion[GIT_HASH.size()];
     } MachineBucketData = {FormatVersion, HostFeatureHash.HostFeaturesHash};
+    // Code that another build of FEX made is never used, even if a change to the code generation forgot the format version.
+    std::ranges::copy(GIT_HASH, MachineBucketData.FEXVersion);
 
     fextl::vector<uint8_t> BucketBytes(sizeof(MachineBucketData) + (sizeof(uint8_t) * 2) + SerializedConfig.size());
     memcpy(BucketBytes.data(), &MachineBucketData, sizeof(MachineBucketData));
