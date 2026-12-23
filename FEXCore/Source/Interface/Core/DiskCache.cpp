@@ -701,6 +701,7 @@ namespace DiskCache {
       }
     }
     // found a lookup key match, check for guest hash match now
+    fextl::vector<uint64_t> GuestPages;
     bool FoundMatchingHash = false;
     bool Advance = false;
     while (!FoundMatchingHash) {
@@ -762,6 +763,20 @@ namespace DiskCache {
         IndexEntry& Entry = *EntryUnderReview;
         // only renew the hash if the candidate footprint is different than previous
         if (FirstHash || LastFootprintHashed != CurrentFootprint) {
+          GuestPages.clear();
+          for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
+            uint64_t FirstPage = (Entry.GuestExtents[i] + GuestRIP) & Utils::FEX_PAGE_MASK;
+            uint64_t LastPage = (Entry.GuestExtents[i] + GuestRIP + Entry.GuestExtents[i + 1] - 1) & Utils::FEX_PAGE_MASK;
+            for (uint64_t Page = FirstPage; Page <= LastPage; Page += Utils::FEX_PAGE_SIZE) {
+              if (GuestPages.size() == 0 || Page != GuestPages.back()) {
+                GuestPages.push_back(Page);
+                // Writes to the page must be tracked before its code is read, as in the decoder. Another thread could otherwise change the
+                // code before the block gets into the lookup cache, and nobody would notice.
+                CTX->SyscallHandler->MarkGuestExecutableRange(Thread, Page, Utils::FEX_PAGE_SIZE);
+              }
+            }
+          }
+
           XXH3_state_t HashState;
           XXH3_128bits_reset(&HashState);
           for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
@@ -823,17 +838,6 @@ namespace DiskCache {
     }
 
     IndexEntry& Entry = *EntryUnderReview;
-
-    fextl::vector<uint64_t> GuestPages;
-    for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
-      uint64_t FirstPage = (Entry.GuestExtents[i] + GuestRIP) & Utils::FEX_PAGE_MASK;
-      uint64_t LastPage = (Entry.GuestExtents[i] + GuestRIP + Entry.GuestExtents[i + 1] - 1) & Utils::FEX_PAGE_MASK;
-      for (uint64_t Page = FirstPage; Page <= LastPage; Page += Utils::FEX_PAGE_SIZE) {
-        if (GuestPages.size() == 0 || Page != GuestPages.back()) {
-          GuestPages.push_back(Page);
-        }
-      }
-    }
 
     // this seems to be a full hit, pull from disk and check the entry is big enough to have everything (except GuestCode)
     CodeHitData HitData;

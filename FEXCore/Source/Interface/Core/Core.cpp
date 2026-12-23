@@ -997,7 +997,11 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
 
   // Disk Cache
   if (!CodeCache.IsGeneratingCache) {
-    if (DiskCacheGuestCodeKey) {
+    // Writes to pages whose code validates itself aren't tracked. The guest code may have changed since it was decoded, and the block would
+    // be stored with the hash of other code than its own.
+    if (DiskCacheGuestCodeKey && std::ranges::none_of(CodePages, [&](uint64_t CodePage) {
+          return SyscallHandler->NeedsCodeValidation(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+        })) {
       std::span<const FEXCore::CPU::Relocation> Relocations;
       if (DebugData && DebugData->Relocations) {
         Relocations = *DebugData->Relocations;
