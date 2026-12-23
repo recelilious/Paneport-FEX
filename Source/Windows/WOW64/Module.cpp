@@ -272,8 +272,6 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   const auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(Context->ExtendedRegisters);
 
   CTX->SetXMMRegistersFromState(Thread, reinterpret_cast<const __uint128_t*>(XSave->XmmRegisters), nullptr);
-  memcpy(State.mm, XSave->FloatRegisters, sizeof(State.mm));
-
   State.FCW = XSave->ControlWord;
   State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = XSave->StatusWord & 1;
   State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (XSave->StatusWord >> 8) & 1;
@@ -282,6 +280,12 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (XSave->StatusWord >> 14) & 1;
   State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (XSave->StatusWord >> 11) & 0b111;
   State.AbridgedFTW = XSave->TagWord;
+
+  // The context has the registers in the order of the stack, from the top on, and the state has them by their number.
+  const uint32_t Top = State.flags[FEXCore::X86State::X87FLAG_TOP_LOC];
+  for (uint32_t i = 0; i < 8; i++) {
+    memcpy(State.mm[(Top + i) & 7], &XSave->FloatRegisters[i], sizeof(State.mm[0]));
+  }
 }
 
 void StoreWowContextFromState(WOW64_CONTEXT* Context) {
@@ -314,7 +318,15 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
   auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(Context->ExtendedRegisters);
 
   CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(XSave->XmmRegisters), nullptr);
-  memcpy(XSave->FloatRegisters, State.mm, sizeof(State.mm));
+  // In the order of the stack, as LoadStateFromWowContext expects them. FloatSave has the ten bytes of each without a gap.
+  uint64_t Stack[8][2];
+  static_assert(sizeof(Stack) == sizeof(State.mm) && sizeof(Context->FloatSave.RegisterArea) == 80);
+  const uint32_t Top = State.flags[FEXCore::X86State::X87FLAG_TOP_LOC];
+  for (uint32_t i = 0; i < 8; i++) {
+    memcpy(Stack[i], State.mm[(Top + i) & 7], sizeof(Stack[i]));
+    memcpy(&Context->FloatSave.RegisterArea[i * 10], Stack[i], 10);
+  }
+  memcpy(XSave->FloatRegisters, Stack, sizeof(Stack));
 
   XSave->ControlWord = State.FCW;
   XSave->StatusWord = (State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
@@ -324,7 +336,7 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
 
   Context->FloatSave.ControlWord = XSave->ControlWord;
   Context->FloatSave.StatusWord = XSave->StatusWord;
-  Context->FloatSave.TagWord = FEXCore::FPState::ConvertFromAbridgedFTW(XSave->StatusWord, State.mm, XSave->TagWord);
+  Context->FloatSave.TagWord = FEXCore::FPState::ConvertFromAbridgedFTW(XSave->StatusWord, Stack, XSave->TagWord);
   Context->FloatSave.ErrorOffset = XSave->ErrorOffset;
   Context->FloatSave.ErrorSelector = XSave->ErrorSelector | (XSave->ErrorOpcode << 16);
   Context->FloatSave.DataOffset = XSave->DataOffset;
