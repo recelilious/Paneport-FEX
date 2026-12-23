@@ -41,6 +41,10 @@ void RunFuncArray(TFuncIt Begin, TFuncIt End, TArgs... Args) {
   }
 }
 
+// Paneport: looked up before the allocator maps anything. The lookup takes the loader's lock, which another thread may
+// hold for as long as it waits for this one.
+int(__cdecl* WineDbgOutput)(const char*) {};
+
 // Paneport: rpmalloc's own function reserves the alignment besides the size, which doubles what each heap takes, and
 // returns null when there is no room, at which FEX faults somewhere else. The logger formats its messages in memory of
 // this allocator, so this one is made on the stack.
@@ -50,9 +54,8 @@ void* MapForAllocator(size_t Size, size_t Alignment, size_t* Offset, size_t* Map
     char Message[160] {};
     fmt::format_to_n(Message, sizeof(Message) - 1, "A Couldn't reserve {} bytes of addresses for FEX's allocator on thread {:X}\n", Size,
                      GetCurrentThreadId());
-    using DbgOutput = int(__cdecl*)(const char*);
-    if (const auto Output = reinterpret_cast<DbgOutput>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"))) {
-      Output(Message);
+    if (WineDbgOutput) {
+      WineDbgOutput(Message);
     }
     FEX_TRAP_EXECUTION;
   }
@@ -67,6 +70,7 @@ extern "C" void* (*rp_mmap_hook)(size_t Size, size_t Alignment, size_t* Offset, 
 
 namespace FEX::Windows {
 void InitCRTProcess() {
+  WineDbgOutput = reinterpret_cast<decltype(WineDbgOutput)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_dbg_output"));
   rp_mmap_hook = MapForAllocator;
   rpmalloc_initialize(nullptr);
 

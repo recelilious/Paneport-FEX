@@ -351,19 +351,34 @@ if (ENABLE_FEX_ALLOCATOR)
     # Paneport: every thread has a heap of its own, and a heap reserves a span for each of three
     # sizes of pages, of which a thread of FEX uses at least two. With spans of 256 MiB that is
     # half a GiB of addresses for each thread, more than an iOS app has for the 80 threads of a
-    # game. A span of 16 MiB is the smallest that still holds the largest block of the
-    # allocator's size classes, 8 MiB, and its page. The sizes are plain definitions in the
-    # allocator's source, so the build compiles a copy with other ones and stops when they are
-    # not where they were.
+    # game. The build compiles a copy of the allocator with spans of 16 MiB and stops unless each
+    # line that it replaces stands in the source exactly once.
+    #
+    # A large page is as large as its span then, and has room for one block of the largest size
+    # class, 8 MiB, where the allocator's own has room for seven. A page of one block is full, and
+    # so in no list, when that block is freed. The allocator knows no such page and takes it out of
+    # a list through a null pointer, so the copy first puts it back into the list.
+    function(replace_only_line Text Old New)
+      string(REPLACE "${Old}" "" Rest "${${Text}}")
+      string(LENGTH "${${Text}}" TextLength)
+      string(LENGTH "${Rest}" RestLength)
+      string(LENGTH "${Old}" OldLength)
+      math(EXPR Removed "${TextLength} - ${RestLength}")
+      if (NOT Removed EQUAL OldLength)
+        message(FATAL_ERROR "rpmalloc.c does not have this exactly once: ${Old}")
+      endif()
+      string(REPLACE "${Old}" "${New}" Result "${${Text}}")
+      set(${Text} "${Result}" PARENT_SCOPE)
+    endfunction()
+
     set(RPMALLOC_SOURCE "${CMAKE_SOURCE_DIR}/External/rpmalloc/rpmalloc/rpmalloc.c")
     set(RPMALLOC_COPY "${CMAKE_BINARY_DIR}/rpmalloc-small-spans/rpmalloc.c")
     file(READ "${RPMALLOC_SOURCE}" RPMALLOC_TEXT)
-    string(REPLACE "#define LARGE_PAGE_SIZE_SHIFT 26" "#define LARGE_PAGE_SIZE_SHIFT 24" RPMALLOC_PAGES "${RPMALLOC_TEXT}")
-    string(REPLACE "#define SPAN_SIZE (256 * 1024 * 1024)" "#define SPAN_SIZE LARGE_PAGE_SIZE" RPMALLOC_SPANS "${RPMALLOC_PAGES}")
-    if (RPMALLOC_PAGES STREQUAL RPMALLOC_TEXT OR RPMALLOC_SPANS STREQUAL RPMALLOC_PAGES)
-      message(FATAL_ERROR "rpmalloc.c no longer defines LARGE_PAGE_SIZE_SHIFT and SPAN_SIZE as this file expects")
-    endif()
-    file(WRITE "${RPMALLOC_COPY}" "${RPMALLOC_SPANS}")
+    replace_only_line(RPMALLOC_TEXT "#define LARGE_PAGE_SIZE_SHIFT 26" "#define LARGE_PAGE_SIZE_SHIFT 24")
+    replace_only_line(RPMALLOC_TEXT "#define SPAN_SIZE (256 * 1024 * 1024)" "#define SPAN_SIZE LARGE_PAGE_SIZE")
+    replace_only_line(RPMALLOC_TEXT "if (UNEXPECTED(--page->block_used == 0)) {"
+      "if (page->is_full && page->block_used == 1)\n\t\tpage_full_to_available(page);\n\tif (UNEXPECTED(--page->block_used == 0)) {")
+    file(WRITE "${RPMALLOC_COPY}" "${RPMALLOC_TEXT}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RPMALLOC_SOURCE}")
     set_property(TARGET rpmalloc PROPERTY SOURCES "${RPMALLOC_COPY}")
     target_include_directories(rpmalloc PRIVATE "${CMAKE_SOURCE_DIR}/External/rpmalloc/rpmalloc/")
