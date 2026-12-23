@@ -161,13 +161,6 @@ namespace DiskCache {
     if (FileSize < 0) {
       return false;
     }
-    uint64_t WriteOffset = (uint64_t)FileSize;
-
-    if (FD->PWrite(Key.bytes, sizeof(Key.bytes), WriteOffset) != sizeof(Key.bytes)) {
-      return false;
-    }
-    WriteOffset += sizeof(Key.bytes);
-
     uint64_t TotalBlobSize = 0;
     for (const std::span<const uint8_t>& Chunk : BlobChunks) {
       TotalBlobSize += Chunk.size();
@@ -178,24 +171,22 @@ namespace DiskCache {
                                                .crc = 0, // todo? maybe
                                                .uncompressed_size = (uint32_t)TotalBlobSize};
 
-    if (FD->PWrite(&ScratchHeader, sizeof(ScratchHeader), WriteOffset) != sizeof(ScratchHeader)) {
-      return false;
-    }
-    WriteOffset += sizeof(ScratchHeader);
-
-    OutBlobOffset = WriteOffset;
-
+    // One write for the whole entry. The end of the process kills the thread that writes wherever it is, and half of an entry would cost the
+    // whole database at the next start.
+    fextl::vector<uint8_t> Entry;
+    Entry.reserve(sizeof(Key.bytes) + sizeof(ScratchHeader) + TotalBlobSize);
+    const auto Append = [&Entry](const void* Data, size_t Size) {
+      const auto* Bytes = reinterpret_cast<const uint8_t*>(Data);
+      Entry.insert(Entry.end(), Bytes, Bytes + Size);
+    };
+    Append(Key.bytes, sizeof(Key.bytes));
+    Append(&ScratchHeader, sizeof(ScratchHeader));
     for (const std::span<const uint8_t>& Chunk : BlobChunks) {
-      if (Chunk.size() == 0) {
-        continue;
-      }
-      if (FD->PWrite(Chunk.data(), Chunk.size(), WriteOffset) != (ssize_t)Chunk.size()) {
-        return false;
-      }
-      WriteOffset += Chunk.size();
+      Append(Chunk.data(), Chunk.size());
     }
 
-    return true;
+    OutBlobOffset = (uint64_t)FileSize + sizeof(Key.bytes) + sizeof(ScratchHeader);
+    return FD->PWrite(Entry.data(), Entry.size(), FileSize) == (ssize_t)Entry.size();
   }
 
   bool IndexedDB::Open(const fextl::string& CacheDBName, bool ReadOnly) {
