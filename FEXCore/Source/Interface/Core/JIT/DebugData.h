@@ -19,6 +19,7 @@ struct DebugDataSubblock {
 struct DebugDataGuestOpcode {
   uint64_t GuestEntryOffset;
   ptrdiff_t HostEntryOffset;
+  bool CarryInverted {true}; ///< Whether the host's carry is the opposite of the guest's, as at the edges of a block
 };
 
 /**

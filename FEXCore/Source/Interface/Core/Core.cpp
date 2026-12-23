@@ -147,7 +147,7 @@ uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thr
   return InlineTail ? InlineTail->RIP : 0;
 }
 
-uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+ContextImpl::GuestOpcodeState ContextImpl::FindGuestOpcode(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
   const auto Frame = Thread->CurrentFrame;
   const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
   auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
@@ -164,11 +164,14 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
       // Reconstruct RIP from JIT entries for this block.
       uint64_t StartingHostPC = BlockBegin;
       uint64_t StartingGuestRIP = InlineTail->RIP;
+      bool CarryInverted = true;
 
       for (uint32_t i = 0; i < InlineTail->NumberOfRIPEntries; ++i) {
         auto Offset = FEXCore::Utils::vl64pair::Decode(RIPEntry);
         RIPEntry += Offset.Size;
-        if (HostPC >= (StartingHostPC + Offset.IntegerARMPC)) {
+        if (Offset.IntegerARMPC == 0 && Offset.IntegerX86RIP == 0) {
+          CarryInverted ^= true;
+        } else if (HostPC >= (StartingHostPC + Offset.IntegerARMPC)) {
           // We are beyond this entry, keep going forward.
           StartingHostPC += Offset.IntegerARMPC;
           StartingGuestRIP += Offset.IntegerX86RIP;
@@ -177,16 +180,20 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
           break;
         }
       }
-      return StartingGuestRIP;
+      return {StartingGuestRIP, CarryInverted};
     }
   }
 
   // Fallback to what is stored in the RIP currently.
-  return Frame->State.rip;
+  return {Frame->State.rip, true};
+}
+
+uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+  return FindGuestOpcode(Thread, HostPC).RIP;
 }
 
 uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs,
-                                                 uint64_t PSTATE) {
+                                                 uint64_t PSTATE, uint64_t HostPC) {
   const auto Frame = Thread->CurrentFrame;
   uint32_t EFLAGS {};
 
@@ -229,8 +236,10 @@ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadSt
   uint32_t ZF = (Packed_NZCV >> IR::OpDispatchBuilder::IndexNZCV(X86State::RFLAG_ZF_RAW_LOC)) & 1;
   uint32_t SF = (Packed_NZCV >> IR::OpDispatchBuilder::IndexNZCV(X86State::RFLAG_SF_RAW_LOC)) & 1;
 
-  // CF is inverted in our representation, undo the invert here.
-  CF ^= 1;
+  // CF is inverted in our representation, undo the invert here. Inside of a block, some instructions leave it as it is.
+  if (!WasInJIT || !HostPC || FindGuestOpcode(Thread, HostPC).CarryInverted) {
+    CF ^= 1;
+  }
 
   // Pack in to EFLAGS
   EFLAGS |= OF << X86State::RFLAG_OF_RAW_LOC;
@@ -659,10 +668,10 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
         const bool CanHaveSideEffects = Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo);
         if (CanHaveSideEffects) {
-          Thread->OpDispatcher->StoreHeldX87AndMMX();
+          Thread->OpDispatcher->StoreHeldState();
         }
         if (ExtendedDebugInfo || CanHaveSideEffects) {
-          Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+          Thread->OpDispatcher->BeginGuestOpcode(InstAddress - GuestRIP);
         }
 
         // There is nothing to compare if not a single byte could be read. The block is dropped when such memory becomes executable.
@@ -753,6 +762,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
 
           HadInvalidInst = true;
         }
+        Thread->OpDispatcher->EndGuestOpcode();
 
         const bool NeedsBlockEnd = (HadDispatchError && TotalInstructions > 0) ||
                                    (Thread->OpDispatcher->NeedsBlockEnder() && i + 1 == InstsInBlock) || HadInvalidInst;

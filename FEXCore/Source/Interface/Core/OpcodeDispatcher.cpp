@@ -3177,6 +3177,7 @@ void OpDispatchBuilder::INCOp(OpcodeArgs) {
   }
 
   if (!IsLocked) {
+    NoteKeptCarry();
     StoreResultGPR(Op, Result);
   }
 }
@@ -3218,6 +3219,7 @@ void OpDispatchBuilder::DECOp(OpcodeArgs) {
   }
 
   if (!IsLocked) {
+    NoteKeptCarry();
     StoreResultGPR(Op, Result);
   }
 }

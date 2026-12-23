@@ -1130,23 +1130,35 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
   //   // How much to offset the RIP from the previous entry.
   //   FEXCore::Utils::vl64 GuestRIPOffset;
   // };
+  //
+  // An entry of two zeros changes neither. It says that the carry's sense changes there, which is inverted at the start.
 
   const auto JITRIPEntriesBegin = JITBlockTailLocation + sizeof(JITBlockTail);
   auto JITRIPEntriesLocation = JITRIPEntriesBegin;
 
   {
     // Store the RIP entries.
-    JITBlockTail.NumberOfRIPEntries = DebugData->GuestOpcodes.size();
+    JITBlockTail.NumberOfRIPEntries = 0;
     JITBlockTail.OffsetToRIPEntries = JITRIPEntriesBegin - JITBlockTailLocation;
     uintptr_t CurrentRIPOffset = 0;
     uint64_t CurrentPCOffset = 0;
+    bool CurrentCarryInverted = true;
 
     for (size_t i = 0; i < DebugData->GuestOpcodes.size(); i++) {
       const auto& GuestOpcode = DebugData->GuestOpcodes[i];
       int64_t HostPCOffset = GuestOpcode.HostEntryOffset - CurrentPCOffset;
       int64_t GuestRIPOffset = GuestOpcode.GuestEntryOffset - CurrentRIPOffset;
 
-      JITRIPEntriesLocation += FEXCore::Utils::vl64pair::Encode(JITRIPEntriesLocation, HostPCOffset, GuestRIPOffset);
+      if (HostPCOffset || GuestRIPOffset) {
+        JITRIPEntriesLocation += FEXCore::Utils::vl64pair::Encode(JITRIPEntriesLocation, HostPCOffset, GuestRIPOffset);
+        ++JITBlockTail.NumberOfRIPEntries;
+      }
+
+      if (GuestOpcode.CarryInverted != CurrentCarryInverted) {
+        JITRIPEntriesLocation += FEXCore::Utils::vl64pair::Encode(JITRIPEntriesLocation, 0, 0);
+        ++JITBlockTail.NumberOfRIPEntries;
+        CurrentCarryInverted = GuestOpcode.CarryInverted;
+      }
 
       CurrentPCOffset = GuestOpcode.HostEntryOffset;
       CurrentRIPOffset = GuestOpcode.GuestEntryOffset;

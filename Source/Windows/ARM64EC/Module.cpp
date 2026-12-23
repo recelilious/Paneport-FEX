@@ -493,7 +493,7 @@ static void ReconstructThreadState(FEXCore::Core::InternalThreadState* Thread, A
   }
 
   // Spill EFlags
-  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, true, Context.X, Context.Cpsr);
+  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, true, Context.X, Context.Cpsr, Context.Pc);
   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
 }
 

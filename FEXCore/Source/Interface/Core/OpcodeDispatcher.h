@@ -152,6 +152,7 @@ public:
     CFInverted = CFInvertedABI;
 
     FlushRegisterCache();
+    NoteGuestOpcode();
 
     // Start block in X87 state.
     // This is important to ensure that blocks always start with the same state independently of predecessors
@@ -1194,12 +1195,6 @@ public:
       CalculateDeferredFlags();
     }
 
-    const auto GPRSize = GetGPROpSize();
-    const auto VectorSize = GetGuestVectorLength();
-
-    // Write backwards. This is a heuristic to improve coalescing, since we
-    // often copy from (low) fixed GPRs to (high) PF/AF for celebrity
-    // instructions like "add rax, 1". This hack will go away with clauses.
     uint64_t Bits = RegCache.Written;
 
     // We have an SRA only mode that exists as a hack to make register caching
@@ -1219,6 +1214,20 @@ public:
       Bits &= Mask;
     }
 
+    StoreRegisterCache(Bits);
+
+    RegCache.Written &= ~Mask;
+    RegCache.Cached &= ~Mask;
+    RegCache.Partial &= ~Mask;
+  }
+
+  void StoreRegisterCache(uint64_t Bits) {
+    const auto GPRSize = GetGPROpSize();
+    const auto VectorSize = GetGuestVectorLength();
+
+    // Write backwards. This is a heuristic to improve coalescing, since we
+    // often copy from (low) fixed GPRs to (high) PF/AF for celebrity
+    // instructions like "add rax, 1". This hack will go away with clauses.
     while (Bits != 0) {
       uint32_t Index = 63 - std::countl_zero(Bits);
       Ref Value = RegCache.Value[Index];
@@ -1266,26 +1275,48 @@ public:
 
       Bits &= ~(1ull << Index);
     }
-
-    RegCache.Written &= ~Mask;
-    RegCache.Cached &= ~Mask;
-    RegCache.Partial &= ~Mask;
   }
 
-  // The x87 stack and the MMX registers are held in values of the block and otherwise reach the context at its end. A guest exception and
-  // the context of a suspended thread are made from the CPU context, and so is the state in which the guest goes on after a handler. So an
-  // instruction that can fault has to find what the instructions before it left. The reduced precision mode is chosen for speed and goes
-  // without this for x87.
-  void StoreHeldX87AndMMX() {
-    if (MMXState == MMXState_MMX) {
-      constexpr uint64_t MMXMask = ((1ull << (MM7Index - MM0Index + 1)) - 1) << MM0Index;
-      if (RegCache.Written & MMXMask) {
-        FlushRegisterCache(false, true);
-      }
-    } else if (X87Held && !ReducedPrecisionMode) {
+  // The x87 stack, the MMX registers and the direction flag are held in values of the block and otherwise reach the context at its end. A
+  // guest exception and the context of a suspended thread are made from the CPU context, and so is the state in which the guest goes on
+  // after a handler. So an instruction that can fault has to find what the instructions before it left. The reduced precision mode is
+  // chosen for speed and goes without this for x87. The values stay cached.
+  void StoreHeldState() {
+    constexpr uint64_t HeldMask = (((1ull << (MM7Index - MM0Index + 1)) - 1) << MM0Index) | (1ull << DFIndex);
+    if (const uint64_t Bits = RegCache.Written & HeldMask) {
+      StoreRegisterCache(Bits);
+      RegCache.Written &= ~Bits;
+    }
+
+    if (X87Held && !ReducedPrecisionMode) {
       _SyncStackToSlow();
     }
     X87Held = false;
+  }
+
+  // Notes where the host code of an instruction that can fault begins, and whether the carry is inverted there, as the guest's flags are
+  // made from the host's after a fault. An instruction that starts a block or turns the carry around on its way gets a new note.
+  void BeginGuestOpcode(uint32_t Offset) {
+    GuestOpcodeOffset = Offset;
+    NoteGuestOpcode();
+  }
+
+  void NoteGuestOpcode() {
+    if (GuestOpcodeOffset) {
+      _GuestOpcode(*GuestOpcodeOffset, CFInverted);
+      NotedCFInverted = CFInverted;
+    }
+  }
+
+  // INC and DEC keep the guest's carry, and can turn the host's around before their store, which can fault.
+  void NoteKeptCarry() {
+    if (CFInverted != NotedCFInverted && !NZCVDirty) {
+      NoteGuestOpcode();
+    }
+  }
+
+  void EndGuestOpcode() {
+    GuestOpcodeOffset.reset();
   }
 
   IR::OpSize GetGPROpSize() const {
@@ -1300,6 +1331,10 @@ protected:
 
   // Whether there was an x87 operation since the stack was written to the context.
   bool X87Held {};
+
+  // The instruction being translated, if it can fault.
+  std::optional<uint32_t> GuestOpcodeOffset;
+  bool NotedCFInverted {};
 
   void SaveNZCV(IROps Op = OP_DUMMY) override {
     /* Some opcodes are conservatively marked as clobbering flags, but in fact
@@ -1836,6 +1871,7 @@ private:
       }
 
       CFInverted ^= true;
+      NoteGuestOpcode();
     }
 
     LOGMAN_THROW_A_FMT(CFInverted == RequiredInvert, "post condition");
