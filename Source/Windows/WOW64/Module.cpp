@@ -59,6 +59,7 @@ $end_info$
 #include "Common/CPUFeatures.h"
 #include "Common/ExitLocks.h"
 #include "Common/Logging.h"
+#include "Common/OwnWait.h"
 #include "Common/Module.h"
 #include "Common/CRT/CRT.h"
 #include "Common/PortabilityInfo.h"
@@ -85,6 +86,7 @@ struct TLS {
     CONTROL_WORD = WOW64_TLS_MAX_NUMBER - 2,
     THREAD_STATE = WOW64_TLS_MAX_NUMBER - 3,
     CACHED_CALLRET_SP = WOW64_TLS_MAX_NUMBER - 4,
+    // MAX_NUMBER - 5 is the slot of OwnWait.h
   };
 
   _TEB* TEB;
@@ -598,6 +600,7 @@ public:
       // Before the check for a suspension: one that comes during this work is held back, and the system call can wait for good.
       HandleCrossProcessWork();
       Context::UnlockJITContext();
+      FEX::Windows::GiveAlertBack();
       ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(GuestToHost(ReturnRSP + 4))));
       InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
       Context::LockJITContext();

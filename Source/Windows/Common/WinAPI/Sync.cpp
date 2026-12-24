@@ -11,13 +11,16 @@
 #include <winternl.h>
 #include <windows.h>
 #include <processenv.h>
+#include "../OwnWait.h"
 #include "../Priv.h"
 
 WINBOOL WaitOnAddress(volatile void* Address, void* CompareAddress, SIZE_T AddressSize, DWORD dwMilliseconds) {
   LARGE_INTEGER Time;
   // A negative value indicates a relative time measured in 100ns intervals.
   Time.QuadPart = static_cast<ULONGLONG>(dwMilliseconds) * -10000;
-  return RtlWaitOnAddress(const_cast<void*>(Address), CompareAddress, AddressSize, dwMilliseconds == INFINITE ? nullptr : &Time) == STATUS_SUCCESS;
+  const auto Status = RtlWaitOnAddress(const_cast<void*>(Address), CompareAddress, AddressSize, dwMilliseconds == INFINITE ? nullptr : &Time);
+  FEX::Windows::NoteOwnWait();
+  return Status == STATUS_SUCCESS;
 }
 
 void WakeByAddressAll(PVOID Address) {
@@ -33,7 +36,10 @@ DLLEXPORT_FUNC(void, InitializeSRWLock, (PSRWLOCK SRWLock)) {
 }
 
 void AcquireSRWLockExclusive(PSRWLOCK SRWLock) {
-  RtlAcquireSRWLockExclusive(SRWLock);
+  if (!RtlTryAcquireSRWLockExclusive(SRWLock)) {
+    RtlAcquireSRWLockExclusive(SRWLock);
+    FEX::Windows::NoteOwnWait();
+  }
 }
 
 void ReleaseSRWLockExclusive(PSRWLOCK SRWLock) {
@@ -41,7 +47,10 @@ void ReleaseSRWLockExclusive(PSRWLOCK SRWLock) {
 }
 
 void AcquireSRWLockShared(PSRWLOCK SRWLock) {
-  RtlAcquireSRWLockShared(SRWLock);
+  if (!RtlTryAcquireSRWLockShared(SRWLock)) {
+    RtlAcquireSRWLockShared(SRWLock);
+    FEX::Windows::NoteOwnWait();
+  }
 }
 
 void ReleaseSRWLockShared(PSRWLOCK SRWLock) {
@@ -61,7 +70,10 @@ DLLEXPORT_FUNC(void, InitializeCriticalSection, (LPCRITICAL_SECTION lpCriticalSe
 }
 
 DLLEXPORT_FUNC(void, EnterCriticalSection, (LPCRITICAL_SECTION lpCriticalSection)) {
-  RtlEnterCriticalSection(lpCriticalSection);
+  if (!RtlTryEnterCriticalSection(lpCriticalSection)) {
+    RtlEnterCriticalSection(lpCriticalSection);
+    FEX::Windows::NoteOwnWait();
+  }
 }
 
 DLLEXPORT_FUNC(void, LeaveCriticalSection, (LPCRITICAL_SECTION lpCriticalSection)) {
@@ -92,7 +104,9 @@ DLLEXPORT_FUNC(WINBOOL, SleepConditionVariableSRW, (PCONDITION_VARIABLE Conditio
   LARGE_INTEGER Time;
   // A negative value indicates a relative time measured in 100ns intervals.
   Time.QuadPart = static_cast<ULONGLONG>(dwMilliseconds) * -10000;
-  return RtlSleepConditionVariableSRW(ConditionVariable, SRWLock, dwMilliseconds == INFINITE ? nullptr : &Time, Flags);
+  const auto Status = RtlSleepConditionVariableSRW(ConditionVariable, SRWLock, dwMilliseconds == INFINITE ? nullptr : &Time, Flags);
+  FEX::Windows::NoteOwnWait();
+  return Status;
 }
 
 DLLEXPORT_FUNC(WINBOOL, InitOnceExecuteOnce, (PINIT_ONCE InitOnce, PINIT_ONCE_FN InitFn, void* Parameter, void** Context)) {
