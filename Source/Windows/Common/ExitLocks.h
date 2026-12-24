@@ -5,6 +5,7 @@
 
 #include <windef.h>
 #include <winbase.h>
+#include <winternl.h>
 
 #include <atomic>
 #include <chrono>
@@ -72,7 +73,7 @@ private:
  * Those threads end wherever they are. One that ends with a lock never gives it back, and the last thread still runs the
  * detach code of the DLLs, which frees memory and compiles blocks, so it would wait for good. If the last thread has these
  * locks when the others end, none of them has one, and none is in the middle of a change to what they protect. The locks of
- * the lookup caches and of the tracked intervals are taken under the first two.
+ * the lookup caches and of the tracked intervals are taken under one of the first two.
  */
 template<typename ThreadMutexType>
 class ExitLocks final {
@@ -89,6 +90,7 @@ public:
 
   // The other threads are gone. Those that waited for a priority mutex are still counted in it, so it can't just be unlocked.
   void Unlock(ThreadMutexType& ThreadMutex, PriorityMutex& CodeMutex, PriorityMutex& OvercommitMutex) {
+    EndSuspension();
     if (HasOvercommitMutex) {
       HasOvercommitMutex = false;
       OvercommitMutex.StealAndDropActiveLocks();
@@ -104,6 +106,13 @@ public:
   }
 
 private:
+  // Another thread may have suspended this one since it began to end the process. That was held back until now, and the thread
+  // that would have resumed this one is gone, so this one would stop for good as soon as it can.
+  static void EndSuspension() {
+    ULONG Count {};
+    while (NtResumeThread(GetCurrentThread(), &Count) == 0 && Count > 1) {}
+  }
+
   // For each of the locks.
   static constexpr uint32_t MaxWaitMs {500};
 
