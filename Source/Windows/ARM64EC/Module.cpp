@@ -51,6 +51,7 @@ $end_info$
 #include "Windows/Common/SHMStats.h"
 #include "Windows/Common/SharedUserData.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <type_traits>
@@ -1078,9 +1079,14 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
 }
 
 NTSTATUS ThreadInit() {
+  const auto CPUArea = GetCPUArea();
+  // ntdll calls this as a callback, but a suspension is only held back when there is a doorbell too. Without one, the thread
+  // would stop with the mutex, which the thread that suspended it can need.
+  ULONG InitDoorbell {};
+  CPUArea.Area->SuspendDoorbell = &InitDoorbell;
+
   std::scoped_lock Lock(ThreadCreationMutex);
   FEX::Windows::InitCRTThread();
-  const auto CPUArea = GetCPUArea();
 
   static constexpr size_t EmulatorStackSize = 0x40000;
   const uint64_t EmulatorStack =
@@ -1145,6 +1151,11 @@ NTSTATUS ThreadInit() {
 
   CPUArea.ThreadState() = Thread;
   CPUArea.Area->SuspendDoorbell = reinterpret_cast<ULONG*>(&Thread->CurrentFrame->SuspendDoorbell);
+  // Take over a suspension that came before. The order matters, as another one can come at any time.
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  if (*static_cast<volatile ULONG*>(&InitDoorbell)) {
+    *CPUArea.Area->SuspendDoorbell = -1;
+  }
   return STATUS_SUCCESS;
 }
 
