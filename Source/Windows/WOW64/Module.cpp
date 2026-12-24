@@ -131,6 +131,7 @@ WOW64_CONTEXT* GetWow64Context() {
 
 struct FrontendThreadData {
   bool InLockedRWXRead {};
+  bool InCrossProcessWork {};
   CHPE_V2_CPU_AREA_INFO CpuArea {};
 
   FrontendThreadData(const TLS& TLS) {
@@ -161,8 +162,7 @@ public:
 
   void unlock() {
     Mutex.unlock();
-    // Another thread can handle the second notification of a pair that comes from another process, so the count can be 0.
-    if (auto* Area = TLS(NtCurrentTeb()).CpuArea(); Area && Area->InSyscallCallback) {
+    if (auto* Area = TLS(NtCurrentTeb()).CpuArea()) {
       --Area->InSyscallCallback;
     }
   }
@@ -209,6 +209,25 @@ TLS GetTLS() {
 
 FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Thread) {
   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
+}
+
+// Handles the notes that other processes left about their changes to the memory of this one.
+void HandleCrossProcessWork() {
+  auto* Data = GetFrontendThreadData(GetTLS().ThreadState());
+  Data->InCrossProcessWork = true;
+  Wow64ProcessPendingCrossProcessItems();
+  Data->InCrossProcessWork = false;
+}
+
+// Locks the mutex for a notification about memory; the one after the change unlocks it. This process holds it over its own
+// change, so that no other thread handles a write to code before the change is recorded. Another process doesn't wait for its
+// notes to be read, so a lock from the first to the second would protect nothing. They can also reach different threads, or
+// only one comes, which would leave the mutex or its count behind. There, only the second takes it, for its own work.
+void LockForMemoryNotification(bool After) {
+  auto* Thread = GetTLS().ThreadState();
+  if (After == (Thread && GetFrontendThreadData(Thread)->InCrossProcessWork)) {
+    ThreadCreationMutex.lock();
+  }
 }
 
 uint64_t GuestToHost(uint64_t GuestAddress) {
@@ -534,7 +553,7 @@ public:
 
       Context::FlushThreadStateContext();
       Context::UnlockJITContext();
-      Wow64ProcessPendingCrossProcessItems();
+      HandleCrossProcessWork();
       ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(GuestToHost(ReturnRSP + 4))));
       InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
       Context::LockJITContext();
@@ -587,7 +606,7 @@ public:
   }
 
   void PreCompile() override {
-    Wow64ProcessPendingCrossProcessItems();
+    HandleCrossProcessWork();
     InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
   }
 };
@@ -944,9 +963,8 @@ void BTCpuNotifyMemoryDirty(void* Address, SIZE_T Size) {
 }
 
 void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, ULONG Status) {
-  if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
+  LockForMemoryNotification(After);
+  if (After) {
     // MEM_RESET(_UNDO) ignores the passed permissions.
     // MEM_RESERVE doesn't actually allow anything to use the memory.
     const bool WasSuccess = Status == STATUS_SUCCESS;
@@ -963,9 +981,8 @@ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, 
 }
 
 void BTCpuNotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, ULONG Status) {
-  if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
+  LockForMemoryNotification(After);
+  if (After) {
     if (!Status) {
       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
     }
@@ -974,9 +991,8 @@ void BTCpuNotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL Af
 }
 
 void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, ULONG Status) {
-  if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
+  LockForMemoryNotification(After);
+  if (After) {
     if (!Status) {
       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
     }

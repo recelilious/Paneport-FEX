@@ -144,6 +144,7 @@ struct ThreadCPUArea {
 
 struct FrontendThreadData {
   bool InLockedRWXRead {};
+  bool InCrossProcessWork {};
 };
 
 namespace {
@@ -191,6 +192,22 @@ public:
 
 FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Thread) {
   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
+}
+
+// Handles the notes that other processes left about their changes to the memory of this one.
+void HandleCrossProcessWork() {
+  ScopedCallbackDisable Guard;
+  auto* Data = GetFrontendThreadData(GetCPUArea().ThreadState());
+  Data->InCrossProcessWork = true;
+  ProcessPendingCrossProcessEmulatorWork();
+  Data->InCrossProcessWork = false;
+}
+
+// Locks the mutex for a notification about memory, see the WOW64 module.
+void LockForMemoryNotification(bool After) {
+  if (After == GetFrontendThreadData(GetCPUArea().ThreadState())->InCrossProcessWork) {
+    ThreadCreationMutex.lock();
+  }
 }
 
 bool IsEmulatorStackAddress(const ThreadCPUArea CPUArea, uint64_t Address) {
@@ -602,7 +619,7 @@ public:
   ECSyscallHandler() = default;
 
   void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) override {
-    ProcessPendingCrossProcessEmulatorWork();
+    HandleCrossProcessWork();
 
     // Manually raise an exeption with the current JIT state packed into a native context, ntdll handles this and
     // reenters the JIT (see dlls/ntdll/signal_arm64ec.c in wine).
@@ -652,7 +669,7 @@ public:
   }
 
   void PreCompile() override {
-    ProcessPendingCrossProcessEmulatorWork();
+    HandleCrossProcessWork();
     InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
   }
 };
@@ -665,7 +682,7 @@ extern "C" void HandleLostCodeWatches() {
 }
 
 extern "C" void SyncThreadContext(CONTEXT* Context) {
-  ProcessPendingCrossProcessEmulatorWork();
+  HandleCrossProcessWork();
   HandleLostCodeWatches();
   auto* Thread = GetCPUArea().ThreadState();
   // All other EFlags bits are lost when converting to/from an ARM64EC context, so merge them in from the current JIT state.
@@ -905,9 +922,8 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL 
     return;
   }
 
-  if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
+  LockForMemoryNotification(After);
+  if (After) {
     // MEM_RESET(_UNDO) ignores the passed permissions.
     // MEM_RESERVE doesn't actually allow anything to use the memory.
     const bool WasSuccess = Status == STATUS_SUCCESS;
@@ -928,9 +944,8 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
     return;
   }
 
-  if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
+  LockForMemoryNotification(After);
+  if (After) {
     if (!Status) {
       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
     }
@@ -943,9 +958,8 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
     return;
   }
 
-  if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
+  LockForMemoryNotification(After);
+  if (After) {
     if (!Status) {
       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
     }
