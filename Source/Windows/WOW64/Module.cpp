@@ -57,6 +57,7 @@ $end_info$
 #include "Common/Threads.h"
 #include "Common/OvercommitTracker.h"
 #include "Common/CPUFeatures.h"
+#include "Common/ExitLocks.h"
 #include "Common/Logging.h"
 #include "Common/Module.h"
 #include "Common/CRT/CRT.h"
@@ -167,8 +168,29 @@ public:
     }
   }
 
+  bool LockForExit(uint32_t Milliseconds) {
+    auto* Area = TLS(NtCurrentTeb()).CpuArea();
+    if (Area) {
+      ++Area->InSyscallCallback;
+    }
+    if (Mutex.LockForExit(Milliseconds)) {
+      return true;
+    }
+    if (Area) {
+      --Area->InSyscallCallback;
+    }
+    return false;
+  }
+
+  void UnlockAfterExit() {
+    Mutex.UnlockAfterExit();
+    if (auto* Area = TLS(NtCurrentTeb()).CpuArea()) {
+      --Area->InSyscallCallback;
+    }
+  }
+
 private:
-  std::recursive_mutex Mutex;
+  FEX::Windows::ExitPriorityMutex Mutex;
 };
 
 class WowSyscallHandler;
@@ -192,6 +214,8 @@ std::optional<FEX::Windows::ImageTracker> ImageTracker;
 
 // Recursive, as an invalidation can come while a notification of the memory that it frees or changes still holds it.
 SuspendSafeMutex ThreadCreationMutex;
+// Only for the thread that ends the process.
+FEX::Windows::ExitLocks<SuspendSafeMutex> ExitLocks;
 // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
 std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
 
@@ -698,7 +722,18 @@ void BTCpuProcessInit() {
   }
 }
 
-void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
+void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
+  // Without a handle, the process ends its other threads between the two calls.
+  if (Handle || !CTX || !OvercommitTracker) {
+    return;
+  }
+
+  if (!After) {
+    ExitLocks.Lock(ThreadCreationMutex, CTX->GetCodeInvalidationMutex(), OvercommitTracker->GetMutex());
+  } else {
+    ExitLocks.Unlock(ThreadCreationMutex, CTX->GetCodeInvalidationMutex(), OvercommitTracker->GetMutex());
+  }
+}
 
 void BTCpuThreadInit() {
   static constexpr size_t DefaultWow64CS {4};

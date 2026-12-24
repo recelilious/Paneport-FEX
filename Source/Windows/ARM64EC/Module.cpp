@@ -41,6 +41,7 @@ $end_info$
 #include "Common/OvercommitTracker.h"
 #include "Common/TSOHandlerConfig.h"
 #include "Common/CPUFeatures.h"
+#include "Common/ExitLocks.h"
 #include "Common/Logging.h"
 #include "Common/Module.h"
 #include "Common/CRT/CRT.h"
@@ -161,7 +162,9 @@ std::optional<FEX::Windows::ImageTracker> ImageTracker;
 // Where Wine maps the shared user data when it cannot map it at its fixed address, or 0.
 uint64_t SharedUserDataAddress {};
 
-std::recursive_mutex ThreadCreationMutex;
+FEX::Windows::ExitPriorityMutex ThreadCreationMutex;
+// Only for the thread that ends the process.
+FEX::Windows::ExitLocks<FEX::Windows::ExitPriorityMutex> ExitLocks;
 // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
 std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
 
@@ -788,7 +791,18 @@ NTSTATUS ProcessInit() {
   return STATUS_SUCCESS;
 }
 
-void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {}
+void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
+  // Without a handle, the process ends its other threads between the two calls.
+  if (Handle || !CTX || !OvercommitTracker) {
+    return;
+  }
+
+  if (!After) {
+    ExitLocks.Lock(ThreadCreationMutex, CTX->GetCodeInvalidationMutex(), OvercommitTracker->GetMutex());
+  } else {
+    ExitLocks.Unlock(ThreadCreationMutex, CTX->GetCodeInvalidationMutex(), OvercommitTracker->GetMutex());
+  }
+}
 
 // Returns true if exception dispatch should be halted and the execution context restored to NativeContext
 bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
