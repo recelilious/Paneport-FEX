@@ -261,13 +261,53 @@ public:
     return AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire);
   }
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+  // Like lock(), but gives up after about the given time. Returns true if the lock was acquired.
+  bool try_lock_for(uint32_t Milliseconds) {
+    auto AtomicFutex = std::atomic_ref<uint32_t>(Futex);
+
+    // Count as a waiting writer, so that no new reader gets in first.
+    uint32_t Expected = AtomicFutex.fetch_add(WRITE_WAITER_INCREMENT) + WRITE_WAITER_INCREMENT;
+    uint32_t Desired {};
+
+    while (true) {
+      while ((Expected & (WRITE_OWNED_BIT | READ_OWNER_COUNT_MASK)) == 0) {
+        Desired = (Expected | WRITE_OWNED_BIT) - WRITE_WAITER_INCREMENT;
+        if (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+          return true;
+        }
+      }
+
+      if (Milliseconds-- == 0) {
+        break;
+      }
+      Sleep(1);
+      Expected = AtomicFutex.load(std::memory_order_relaxed);
+    }
+
+    // Stop waiting, and let the readers go on if nothing else holds them up.
+    bool WakeReaders {};
+    do {
+      Desired = Expected - WRITE_WAITER_INCREMENT;
+      WakeReaders = (Desired & (WRITE_OWNED_BIT | WRITE_WAITER_COUNT_MASK)) == 0 && (Desired & READ_WAITER_BIT);
+      if (WakeReaders) {
+        Desired &= ~READ_WAITER_BIT;
+      }
+    } while (AtomicFutex.compare_exchange_strong(Expected, Desired, std::memory_order_acq_rel, std::memory_order_acquire) == false);
+
+    if (WakeReaders) {
+      FutexWakeReaders();
+    }
+    return false;
+  }
+#endif
+
   // Initialize the internal mutex object to its default initializer state.
-  // Should only ever be used in the child process when a Linux fork() has occured.
+  // Should only ever be used when no other thread is left: in the child process when a Linux fork() has occured, or in a
+  // Windows process that exits and has ended its other threads.
   void StealAndDropActiveLocks() {
     Futex = 0;
   }
-#endif
 
 private:
 

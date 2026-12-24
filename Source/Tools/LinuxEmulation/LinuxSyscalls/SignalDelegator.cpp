@@ -130,8 +130,8 @@ void SignalDelegator::SpillSRA(FEXCore::Core::InternalThreadState* Thread, void*
     }
   }
 
-  uint32_t EFlags =
-    CTX->ReconstructCompactedEFLAGS(Thread, true, ArchHelpers::Context::GetArmGPRs(ucontext), ArchHelpers::Context::GetArmPState(ucontext));
+  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, true, ArchHelpers::Context::GetArmGPRs(ucontext),
+                                                    ArchHelpers::Context::GetArmPState(ucontext), ArchHelpers::Context::GetPc(ucontext));
   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
 #endif
 }

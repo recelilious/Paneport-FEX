@@ -279,7 +279,8 @@ struct CodeCacheHeader {
   // Version history:
   // 1: Initial version
   // 2: Padding code buffer data to enable direct mapping
-  uint32_t FormatVersion = 2;
+  // 3: RIP entries tell where the carry isn't inverted
+  uint32_t FormatVersion = 3;
   uint8_t FEXVersion[20] = {};
   uint32_t NumBlocks;
   uint32_t NumCodePages;

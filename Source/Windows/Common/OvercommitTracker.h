@@ -2,6 +2,7 @@
 #pragma once
 
 #include <FEXCore/Utils/IntervalList.h>
+#include <FEXCore/Utils/WritePriorityMutex.h>
 #include <thread>
 #include <shared_mutex>
 
@@ -16,11 +17,16 @@ class OvercommitTracker {
 private:
   bool IsWine;
   FEXCore::IntervalList<uint64_t> OvercommitIntervals;
-  std::shared_mutex OvercommitIntervalsMutex;
+  FEXCore::Utils::WritePriorityMutex::Mutex OvercommitIntervalsMutex;
 
 public:
   OvercommitTracker(bool IsWine)
     : IsWine {IsWine} {}
+
+  // Only for the thread that ends the process.
+  FEXCore::Utils::WritePriorityMutex::Mutex& GetMutex() {
+    return OvercommitIntervalsMutex;
+  }
 
   void MarkRange(uint64_t Start, uint64_t Length) {
     std::unique_lock Lock {OvercommitIntervalsMutex};

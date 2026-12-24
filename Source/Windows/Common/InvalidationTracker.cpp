@@ -335,6 +335,8 @@ bool InvalidationTracker::NeedsCodeValidation(uint64_t Address, uint64_t Size) {
 uint64_t InvalidationTracker::GetExecuteFaultAddress(uint64_t RIP) {
   static constexpr uint64_t MaxInstSize = 15;
 
+  // So that no thread ends with IntervalsLock, see ExitLocks.
+  std::shared_lock CodeLock(CTX.GetCodeInvalidationMutex());
   std::shared_lock Lock(IntervalsLock);
   for (uint64_t Address = RIP; Address - RIP < MaxInstSize;) {
     const auto Query = XIntervals.Query(Address);

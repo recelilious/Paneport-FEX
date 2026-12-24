@@ -57,6 +57,7 @@ $end_info$
 #include "Common/Threads.h"
 #include "Common/OvercommitTracker.h"
 #include "Common/CPUFeatures.h"
+#include "Common/ExitLocks.h"
 #include "Common/Logging.h"
 #include "Common/Module.h"
 #include "Common/CRT/CRT.h"
@@ -131,12 +132,65 @@ WOW64_CONTEXT* GetWow64Context() {
 
 struct FrontendThreadData {
   bool InLockedRWXRead {};
+  bool InCrossProcessWork {};
   CHPE_V2_CPU_AREA_INFO CpuArea {};
 
   FrontendThreadData(const TLS& TLS) {
+    const auto* InitArea = TLS.CpuArea();
+    CpuArea.InSyscallCallback = InitArea->InSyscallCallback;
     CpuArea.SuspendDoorbell = reinterpret_cast<ULONG*>(&TLS.ThreadState()->CurrentFrame->SuspendDoorbell);
     TLS.CpuArea() = &CpuArea;
+    // Take over a suspension that came before. The order matters, as another one can come at any time.
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    if (*static_cast<volatile ULONG*>(InitArea->SuspendDoorbell)) {
+      *CpuArea.SuspendDoorbell = -1;
+    }
   }
+};
+
+// A recursive mutex whose owner is never suspended while it holds or waits for it. The thread that suspends another one can
+// need the mutex itself, for example to allocate memory or to terminate the other, and would then wait for good.
+// While InSyscallCallback isn't 0, a suspension only sets the doorbell, and the thread stops when it next enters a block.
+// Some memory notifications hold the mutex over a whole system call, and others can come below them, so this is a count.
+class SuspendSafeMutex {
+public:
+  void lock() {
+    if (auto* Area = TLS(NtCurrentTeb()).CpuArea()) {
+      ++Area->InSyscallCallback;
+    }
+    Mutex.lock();
+  }
+
+  void unlock() {
+    Mutex.unlock();
+    if (auto* Area = TLS(NtCurrentTeb()).CpuArea()) {
+      --Area->InSyscallCallback;
+    }
+  }
+
+  bool LockForExit(uint32_t Milliseconds) {
+    auto* Area = TLS(NtCurrentTeb()).CpuArea();
+    if (Area) {
+      ++Area->InSyscallCallback;
+    }
+    if (Mutex.LockForExit(Milliseconds)) {
+      return true;
+    }
+    if (Area) {
+      --Area->InSyscallCallback;
+    }
+    return false;
+  }
+
+  void UnlockAfterExit() {
+    Mutex.UnlockAfterExit();
+    if (auto* Area = TLS(NtCurrentTeb()).CpuArea()) {
+      --Area->InSyscallCallback;
+    }
+  }
+
+private:
+  FEX::Windows::ExitPriorityMutex Mutex;
 };
 
 class WowSyscallHandler;
@@ -159,7 +213,9 @@ std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
 std::optional<FEX::Windows::ImageTracker> ImageTracker;
 
 // Recursive, as an invalidation can come while a notification of the memory that it frees or changes still holds it.
-std::recursive_mutex ThreadCreationMutex;
+SuspendSafeMutex ThreadCreationMutex;
+// Only for the thread that ends the process.
+FEX::Windows::ExitLocks<SuspendSafeMutex> ExitLocks;
 // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
 std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
 
@@ -177,6 +233,25 @@ TLS GetTLS() {
 
 FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Thread) {
   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
+}
+
+// Handles the notes that other processes left about their changes to the memory of this one.
+void HandleCrossProcessWork() {
+  auto* Data = GetFrontendThreadData(GetTLS().ThreadState());
+  Data->InCrossProcessWork = true;
+  Wow64ProcessPendingCrossProcessItems();
+  Data->InCrossProcessWork = false;
+}
+
+// Locks the mutex for a notification about memory; the one after the change unlocks it. This process holds it over its own
+// change, so that no other thread handles a write to code before the change is recorded. Another process doesn't wait for its
+// notes to be read, so a lock from the first to the second would protect nothing. They can also reach different threads, or
+// only one comes, which would leave the mutex or its count behind. There, only the second takes it, for its own work.
+void LockForMemoryNotification(bool After) {
+  auto* Thread = GetTLS().ThreadState();
+  if (After == (Thread && GetFrontendThreadData(Thread)->InCrossProcessWork)) {
+    ThreadCreationMutex.lock();
+  }
 }
 
 uint64_t GuestToHost(uint64_t GuestAddress) {
@@ -272,8 +347,6 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   const auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(Context->ExtendedRegisters);
 
   CTX->SetXMMRegistersFromState(Thread, reinterpret_cast<const __uint128_t*>(XSave->XmmRegisters), nullptr);
-  memcpy(State.mm, XSave->FloatRegisters, sizeof(State.mm));
-
   State.FCW = XSave->ControlWord;
   State.flags[FEXCore::X86State::X87FLAG_IE_LOC] = XSave->StatusWord & 1;
   State.flags[FEXCore::X86State::X87FLAG_C0_LOC] = (XSave->StatusWord >> 8) & 1;
@@ -282,6 +355,12 @@ void LoadStateFromWowContext(FEXCore::Core::InternalThreadState* Thread) {
   State.flags[FEXCore::X86State::X87FLAG_C3_LOC] = (XSave->StatusWord >> 14) & 1;
   State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] = (XSave->StatusWord >> 11) & 0b111;
   State.AbridgedFTW = XSave->TagWord;
+
+  // The context has the registers in the order of the stack, from the top on, and the state has them by their number.
+  const uint32_t Top = State.flags[FEXCore::X86State::X87FLAG_TOP_LOC];
+  for (uint32_t i = 0; i < 8; i++) {
+    memcpy(State.mm[(Top + i) & 7], &XSave->FloatRegisters[i], sizeof(State.mm[0]));
+  }
 }
 
 void StoreWowContextFromState(WOW64_CONTEXT* Context) {
@@ -314,7 +393,15 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
   auto* XSave = reinterpret_cast<XSAVE_FORMAT*>(Context->ExtendedRegisters);
 
   CTX->ReconstructXMMRegisters(Thread, reinterpret_cast<__uint128_t*>(XSave->XmmRegisters), nullptr);
-  memcpy(XSave->FloatRegisters, State.mm, sizeof(State.mm));
+  // In the order of the stack, as LoadStateFromWowContext expects them. FloatSave has the ten bytes of each without a gap.
+  uint64_t Stack[8][2];
+  static_assert(sizeof(Stack) == sizeof(State.mm) && sizeof(Context->FloatSave.RegisterArea) == 80);
+  const uint32_t Top = State.flags[FEXCore::X86State::X87FLAG_TOP_LOC];
+  for (uint32_t i = 0; i < 8; i++) {
+    memcpy(Stack[i], State.mm[(Top + i) & 7], sizeof(Stack[i]));
+    memcpy(&Context->FloatSave.RegisterArea[i * 10], Stack[i], 10);
+  }
+  memcpy(XSave->FloatRegisters, Stack, sizeof(Stack));
 
   XSave->ControlWord = State.FCW;
   XSave->StatusWord = (State.flags[FEXCore::X86State::X87FLAG_TOP_LOC] << 11) | (State.flags[FEXCore::X86State::X87FLAG_C0_LOC] << 8) |
@@ -324,7 +411,7 @@ void StoreWowContextFromState(WOW64_CONTEXT* Context) {
 
   Context->FloatSave.ControlWord = XSave->ControlWord;
   Context->FloatSave.StatusWord = XSave->StatusWord;
-  Context->FloatSave.TagWord = FEXCore::FPState::ConvertFromAbridgedFTW(XSave->StatusWord, State.mm, XSave->TagWord);
+  Context->FloatSave.TagWord = FEXCore::FPState::ConvertFromAbridgedFTW(XSave->StatusWord, Stack, XSave->TagWord);
   Context->FloatSave.ErrorOffset = XSave->ErrorOffset;
   Context->FloatSave.ErrorSelector = XSave->ErrorSelector | (XSave->ErrorOpcode << 16);
   Context->FloatSave.DataOffset = XSave->DataOffset;
@@ -354,7 +441,7 @@ void ReconstructThreadState(CONTEXT* Context) {
   }
 
   // Spill EFlags
-  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, true, Context->X, Context->Cpsr);
+  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, true, Context->X, Context->Cpsr, Context->Pc);
   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
 }
 
@@ -490,7 +577,7 @@ public:
 
       Context::FlushThreadStateContext();
       Context::UnlockJITContext();
-      Wow64ProcessPendingCrossProcessItems();
+      HandleCrossProcessWork();
       ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(GuestToHost(ReturnRSP + 4))));
       InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
       Context::LockJITContext();
@@ -547,7 +634,7 @@ public:
   }
 
   void PreCompile() override {
-    Wow64ProcessPendingCrossProcessItems();
+    HandleCrossProcessWork();
     InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
   }
 };
@@ -639,10 +726,28 @@ void BTCpuProcessInit() {
   }
 }
 
-void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
+void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
+  // Without a handle, the process ends its other threads between the two calls.
+  if (Handle || !CTX || !OvercommitTracker) {
+    return;
+  }
+
+  if (!After) {
+    ExitLocks.Lock(ThreadCreationMutex, CTX->GetCodeInvalidationMutex(), OvercommitTracker->GetMutex());
+  } else {
+    ExitLocks.Unlock(ThreadCreationMutex, CTX->GetCodeInvalidationMutex(), OvercommitTracker->GetMutex());
+  }
+}
 
 void BTCpuThreadInit() {
   static constexpr size_t DefaultWow64CS {4};
+  const auto TLS = GetTLS();
+  // Holds a suspension back until the thread has its own area, as the mutex is locked before.
+  ULONG InitDoorbell {};
+  CHPE_V2_CPU_AREA_INFO InitArea {};
+  InitArea.SuspendDoorbell = &InitDoorbell;
+  TLS.CpuArea() = &InitArea;
+
   std::scoped_lock Lock(ThreadCreationMutex);
   FEX::Windows::InitCRTThread();
   auto* Thread = CTX->CreateThread();
@@ -667,7 +772,6 @@ void BTCpuThreadInit() {
 
   FEX::Windows::CallRetStack::InitializeThread(Thread);
 
-  const auto TLS = GetTLS();
   TLS.ThreadState() = Thread;
 
   Thread->FrontendPtr = new FrontendThreadData(TLS);
@@ -898,11 +1002,17 @@ void BTCpuNotifyMemoryDirty(void* Address, SIZE_T Size) {
 }
 
 void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, ULONG Status) {
-  if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
-    // MEM_RESET(_UNDO) ignores the passed permissions
-    if (!Status && !(Type & (MEM_RESET | MEM_RESET_UNDO))) {
+  LockForMemoryNotification(After);
+  if (After) {
+    // MEM_RESET(_UNDO) ignores the passed permissions.
+    // MEM_RESERVE doesn't actually allow anything to use the memory.
+    const bool WasSuccess = Status == STATUS_SUCCESS;
+    const bool IsNotReset = (Type & (MEM_RESET | MEM_RESET_UNDO)) == 0;
+    // (Type & MEM_COMMIT) = Need to track
+    // (Type & (MEM_COMMIT | MEM_RESERVE)) = Need to track
+    // (TYPE & MEM_RESERVE) = No need to track
+    const bool IsNotReserveWithoutCommit = (Type & (MEM_COMMIT | MEM_RESERVE)) != MEM_RESERVE;
+    if (WasSuccess && IsNotReset && IsNotReserveWithoutCommit) {
       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
     }
     ThreadCreationMutex.unlock();
@@ -910,9 +1020,8 @@ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, 
 }
 
 void BTCpuNotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, ULONG Status) {
-  if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
+  LockForMemoryNotification(After);
+  if (After) {
     if (!Status) {
       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
     }
@@ -921,9 +1030,8 @@ void BTCpuNotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL Af
 }
 
 void BTCpuNotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, ULONG Status) {
-  if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
+  LockForMemoryNotification(After);
+  if (After) {
     if (!Status) {
       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
     }

@@ -41,6 +41,7 @@ $end_info$
 #include "Common/OvercommitTracker.h"
 #include "Common/TSOHandlerConfig.h"
 #include "Common/CPUFeatures.h"
+#include "Common/ExitLocks.h"
 #include "Common/Logging.h"
 #include "Common/Module.h"
 #include "Common/CRT/CRT.h"
@@ -51,6 +52,7 @@ $end_info$
 #include "Windows/Common/SHMStats.h"
 #include "Windows/Common/SharedUserData.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <type_traits>
@@ -144,6 +146,7 @@ struct ThreadCPUArea {
 
 struct FrontendThreadData {
   bool InLockedRWXRead {};
+  bool InCrossProcessWork {};
 };
 
 namespace {
@@ -159,7 +162,9 @@ std::optional<FEX::Windows::ImageTracker> ImageTracker;
 // Where Wine maps the shared user data when it cannot map it at its fixed address, or 0.
 uint64_t SharedUserDataAddress {};
 
-std::recursive_mutex ThreadCreationMutex;
+FEX::Windows::ExitPriorityMutex ThreadCreationMutex;
+// Only for the thread that ends the process.
+FEX::Windows::ExitLocks<FEX::Windows::ExitPriorityMutex> ExitLocks;
 // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
 std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
 
@@ -191,6 +196,22 @@ public:
 
 FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Thread) {
   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
+}
+
+// Handles the notes that other processes left about their changes to the memory of this one.
+void HandleCrossProcessWork() {
+  ScopedCallbackDisable Guard;
+  auto* Data = GetFrontendThreadData(GetCPUArea().ThreadState());
+  Data->InCrossProcessWork = true;
+  ProcessPendingCrossProcessEmulatorWork();
+  Data->InCrossProcessWork = false;
+}
+
+// Locks the mutex for a notification about memory, see the WOW64 module.
+void LockForMemoryNotification(bool After) {
+  if (After == GetFrontendThreadData(GetCPUArea().ThreadState())->InCrossProcessWork) {
+    ThreadCreationMutex.lock();
+  }
 }
 
 bool IsEmulatorStackAddress(const ThreadCPUArea CPUArea, uint64_t Address) {
@@ -493,7 +514,7 @@ static void ReconstructThreadState(FEXCore::Core::InternalThreadState* Thread, A
   }
 
   // Spill EFlags
-  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, true, Context.X, Context.Cpsr);
+  uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(Thread, true, Context.X, Context.Cpsr, Context.Pc);
   CTX->SetFlagsFromCompactedEFLAGS(Thread, EFlags);
 }
 
@@ -602,7 +623,7 @@ public:
   ECSyscallHandler() = default;
 
   void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) override {
-    ProcessPendingCrossProcessEmulatorWork();
+    HandleCrossProcessWork();
 
     // Manually raise an exeption with the current JIT state packed into a native context, ntdll handles this and
     // reenters the JIT (see dlls/ntdll/signal_arm64ec.c in wine).
@@ -656,7 +677,7 @@ public:
   }
 
   void PreCompile() override {
-    ProcessPendingCrossProcessEmulatorWork();
+    HandleCrossProcessWork();
     InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
   }
 };
@@ -669,7 +690,7 @@ extern "C" void HandleLostCodeWatches() {
 }
 
 extern "C" void SyncThreadContext(CONTEXT* Context) {
-  ProcessPendingCrossProcessEmulatorWork();
+  HandleCrossProcessWork();
   HandleLostCodeWatches();
   auto* Thread = GetCPUArea().ThreadState();
   // All other EFlags bits are lost when converting to/from an ARM64EC context, so merge them in from the current JIT state.
@@ -774,7 +795,18 @@ NTSTATUS ProcessInit() {
   return STATUS_SUCCESS;
 }
 
-void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {}
+void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
+  // Without a handle, the process ends its other threads between the two calls.
+  if (Handle || !CTX || !OvercommitTracker) {
+    return;
+  }
+
+  if (!After) {
+    ExitLocks.Lock(ThreadCreationMutex, CTX->GetCodeInvalidationMutex(), OvercommitTracker->GetMutex());
+  } else {
+    ExitLocks.Unlock(ThreadCreationMutex, CTX->GetCodeInvalidationMutex(), OvercommitTracker->GetMutex());
+  }
+}
 
 // Returns true if exception dispatch should be halted and the execution context restored to NativeContext
 bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
@@ -909,11 +941,17 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL 
     return;
   }
 
-  if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
-    // MEM_RESET(_UNDO) ignores the passed permissions
-    if (!Status && !(Type & (MEM_RESET | MEM_RESET_UNDO))) {
+  LockForMemoryNotification(After);
+  if (After) {
+    // MEM_RESET(_UNDO) ignores the passed permissions.
+    // MEM_RESERVE doesn't actually allow anything to use the memory.
+    const bool WasSuccess = Status == STATUS_SUCCESS;
+    const bool IsNotReset = (Type & (MEM_RESET | MEM_RESET_UNDO)) == 0;
+    // (Type & MEM_COMMIT) = Need to track
+    // (Type & (MEM_COMMIT | MEM_RESERVE)) = Need to track
+    // (TYPE & MEM_RESERVE) = No need to track
+    const bool IsNotReserveWithoutCommit = (Type & (MEM_COMMIT | MEM_RESERVE)) != MEM_RESERVE;
+    if (WasSuccess && IsNotReset && IsNotReserveWithoutCommit) {
       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
     }
     ThreadCreationMutex.unlock();
@@ -925,9 +963,8 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
     return;
   }
 
-  if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
+  LockForMemoryNotification(After);
+  if (After) {
     if (!Status) {
       InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), true);
     }
@@ -940,9 +977,8 @@ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, 
     return;
   }
 
-  if (!After) {
-    ThreadCreationMutex.lock();
-  } else {
+  LockForMemoryNotification(After);
+  if (After) {
     if (!Status) {
       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), NewProt);
     }
@@ -1061,9 +1097,14 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
 }
 
 NTSTATUS ThreadInit() {
+  const auto CPUArea = GetCPUArea();
+  // ntdll calls this as a callback, but a suspension is only held back when there is a doorbell too. Without one, the thread
+  // would stop with the mutex, which the thread that suspended it can need.
+  ULONG InitDoorbell {};
+  CPUArea.Area->SuspendDoorbell = &InitDoorbell;
+
   std::scoped_lock Lock(ThreadCreationMutex);
   FEX::Windows::InitCRTThread();
-  const auto CPUArea = GetCPUArea();
 
   static constexpr size_t EmulatorStackSize = 0x40000;
   const uint64_t EmulatorStack =
@@ -1128,6 +1169,11 @@ NTSTATUS ThreadInit() {
 
   CPUArea.ThreadState() = Thread;
   CPUArea.Area->SuspendDoorbell = reinterpret_cast<ULONG*>(&Thread->CurrentFrame->SuspendDoorbell);
+  // Take over a suspension that came before. The order matters, as another one can come at any time.
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  if (*static_cast<volatile ULONG*>(&InitDoorbell)) {
+    *CPUArea.Area->SuspendDoorbell = -1;
+  }
   return STATUS_SUCCESS;
 }
 

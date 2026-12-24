@@ -151,8 +151,15 @@ public:
   bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) override;
   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) override;
 
+  // What the entries behind a block's code tell about the instruction at a host address.
+  struct GuestOpcodeState {
+    uint64_t RIP;
+    bool CarryInverted;
+  };
+  GuestOpcodeState FindGuestOpcode(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
-  uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
+  uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE,
+                                      uint64_t HostPC) override;
   void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) override;
 
   void ReconstructXMMRegisters(const FEXCore::Core::InternalThreadState* Thread, __uint128_t* XMM_Low, __uint128_t* YMM_High) override;
