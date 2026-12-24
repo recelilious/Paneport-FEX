@@ -140,6 +140,8 @@ public:
   FEX_DEFAULT_VISIBILITY virtual FEXCore::CPUID::FunctionResults RunCPUIDFunctionName(uint32_t Function, uint32_t Leaf, uint32_t CPU) = 0;
 
   virtual void InitDiskCache() = 0;
+  // For the last thread of a process, once the others are gone. No other thread may run.
+  FEX_DEFAULT_VISIBILITY virtual void StopDiskCache() = 0;
 
   virtual AbstractCodeCache& GetCodeCache() = 0;
   virtual void SetCodeMapWriter(fextl::unique_ptr<CodeMapWriter>) = 0;

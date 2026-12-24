@@ -804,6 +804,7 @@ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
   if (!After) {
     ExitLocks.Lock(ThreadCreationMutex, CTX->GetCodeInvalidationMutex(), OvercommitTracker->GetMutex());
   } else {
+    CTX->StopDiskCache();
     ExitLocks.Unlock(ThreadCreationMutex, CTX->GetCodeInvalidationMutex(), OvercommitTracker->GetMutex());
   }
 }

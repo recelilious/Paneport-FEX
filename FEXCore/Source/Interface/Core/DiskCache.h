@@ -200,6 +200,12 @@ namespace DiskCache {
   class DiskCache {
   public:
     void Init(FEXCore::Context::ContextImpl* CTX);
+    // The threads that ended, the Writer among them, may have had IndexLock, MemoryLRULock or the lock of the Writer's queue. Nothing
+    // takes one of them from here on.
+    void Stop() {
+      ReadingDiskCache = false;
+      WritingDiskCache = false;
+    }
 
     std::optional<CodeHitData> Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
                                       std::optional<uint64_t>& GuestCodeKey);

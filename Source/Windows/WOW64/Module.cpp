@@ -735,6 +735,7 @@ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {
   if (!After) {
     ExitLocks.Lock(ThreadCreationMutex, CTX->GetCodeInvalidationMutex(), OvercommitTracker->GetMutex());
   } else {
+    CTX->StopDiskCache();
     ExitLocks.Unlock(ThreadCreationMutex, CTX->GetCodeInvalidationMutex(), OvercommitTracker->GetMutex());
   }
 }

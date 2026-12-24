@@ -213,6 +213,9 @@ public:
   FEXCore::CPUID::FunctionResults RunCPUIDFunctionName(uint32_t Function, uint32_t Leaf, uint32_t CPU) override;
 
   virtual void InitDiskCache() override {}
+  void StopDiskCache() override {
+    DiskCache.Stop();
+  }
 
   CodeCache& GetCodeCache() override {
     return CodeCache;
