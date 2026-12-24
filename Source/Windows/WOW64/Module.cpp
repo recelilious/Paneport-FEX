@@ -193,6 +193,25 @@ private:
   FEX::Windows::ExitPriorityMutex Mutex;
 };
 
+// Holds a suspension back while a thread ends itself. Its own area is freed with its state, and without an area it would stop at
+// once, with the locks that it has then. It enters no block after this, so a suspension that comes now ends with the thread.
+class EndingThreadArea {
+public:
+  EndingThreadArea() {
+    Area.InSyscallCallback = 1;
+    Area.SuspendDoorbell = &Doorbell;
+    TLS(NtCurrentTeb()).CpuArea() = &Area;
+  }
+
+  ~EndingThreadArea() {
+    TLS(NtCurrentTeb()).CpuArea() = nullptr;
+  }
+
+private:
+  ULONG Doorbell {};
+  CHPE_V2_CPU_AREA_INFO Area {};
+};
+
 class WowSyscallHandler;
 
 namespace {
@@ -576,8 +595,9 @@ public:
       Frame->State.rip = ReturnRIP;
 
       Context::FlushThreadStateContext();
-      Context::UnlockJITContext();
+      // Before the check for a suspension: one that comes during this work is held back, and the system call can wait for good.
       HandleCrossProcessWork();
+      Context::UnlockJITContext();
       ReturnRAX = static_cast<uint64_t>(Wow64SystemServiceEx(static_cast<UINT>(EntryRAX), reinterpret_cast<UINT*>(GuestToHost(ReturnRSP + 4))));
       InvalidationTracker->HandleLostCodeWatches(ThreadCreationMutex);
       Context::LockJITContext();
@@ -808,22 +828,29 @@ void BTCpuThreadTerm(HANDLE Thread, LONG ExitCode) {
     return;
   }
 
-  {
-    std::scoped_lock Lock(ThreadCreationMutex);
-    auto it = Threads.find(ThreadTID);
-    if (it == Threads.end()) {
-      // Thread already terminated
-      return;
-    }
+  std::optional<EndingThreadArea> EndingArea;
+  if (Self) {
+    EndingArea.emplace();
+  }
 
-    Threads.erase(it);
-    if (StatAllocHandler) {
-      StatAllocHandler->DeallocateSlot(TLS.ThreadState()->ThreadStats);
-    }
+  // Held to the end, as the thread's state takes other locks of FEX when it is freed. A process that exits meanwhile waits for
+  // this mutex before it ends the other threads, so none of them ends with such a lock.
+  std::scoped_lock Lock(ThreadCreationMutex);
+  auto it = Threads.find(ThreadTID);
+  if (it == Threads.end()) {
+    // Thread already terminated
+    return;
+  }
+
+  Threads.erase(it);
+  if (StatAllocHandler) {
+    StatAllocHandler->DeallocateSlot(TLS.ThreadState()->ThreadStats);
   }
   auto ThreadState = TLS.ThreadState();
 
-  TLS.CpuArea() = nullptr;
+  if (!Self) {
+    TLS.CpuArea() = nullptr;
+  }
   delete GetFrontendThreadData(ThreadState);
 
   // GDT and LDT are mirrored, only free one.

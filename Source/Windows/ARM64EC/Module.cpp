@@ -194,6 +194,22 @@ public:
   }
 };
 
+// A doorbell for a thread that ends itself, as its own is freed with its state. ntdll calls ThreadTerm as a callback, so with a
+// doorbell a suspension is held back until the thread has given all locks back. Without one it stops the thread at once.
+class EndingThreadDoorbell {
+public:
+  EndingThreadDoorbell() {
+    GetCPUArea().Area->SuspendDoorbell = &Doorbell;
+  }
+
+  ~EndingThreadDoorbell() {
+    GetCPUArea().Area->SuspendDoorbell = nullptr;
+  }
+
+private:
+  ULONG Doorbell {};
+};
+
 FrontendThreadData* GetFrontendThreadData(FEXCore::Core::InternalThreadState* Thread) {
   return static_cast<FrontendThreadData*>(Thread->FrontendPtr);
 }
@@ -1201,18 +1217,23 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
     return Err;
   }
 
-  {
-    std::scoped_lock Lock(ThreadCreationMutex);
-    auto it = Threads.find(ThreadTID);
-    if (it == Threads.end()) {
-      // Thread already terminated
-      return STATUS_SUCCESS;
-    }
+  std::optional<EndingThreadDoorbell> EndingDoorbell;
+  if (Self) {
+    EndingDoorbell.emplace();
+  }
 
-    Threads.erase(it);
-    if (StatAllocHandler) {
-      StatAllocHandler->DeallocateSlot(CPUArea.ThreadState()->ThreadStats);
-    }
+  // Held to the end, as the thread's state takes other locks of FEX when it is freed. A process that exits meanwhile waits for
+  // this mutex before it ends the other threads, so none of them ends with such a lock.
+  std::scoped_lock Lock(ThreadCreationMutex);
+  auto it = Threads.find(ThreadTID);
+  if (it == Threads.end()) {
+    // Thread already terminated
+    return STATUS_SUCCESS;
+  }
+
+  Threads.erase(it);
+  if (StatAllocHandler) {
+    StatAllocHandler->DeallocateSlot(CPUArea.ThreadState()->ThreadStats);
   }
   auto ThreadState = CPUArea.ThreadState();
 
@@ -1224,7 +1245,7 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
   FEX::Windows::CallRetStack::DestroyThread(ThreadState);
   CTX->DestroyThread(ThreadState);
   ::VirtualFree(reinterpret_cast<void*>(CPUArea.EmulatorStackLimit()), 0, MEM_RELEASE);
-  if (ThreadTID == GetCurrentThreadId()) {
+  if (Self) {
     FEX::Windows::DeinitCRTThread();
   }
 
